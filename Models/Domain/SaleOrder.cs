@@ -45,6 +45,20 @@ public class SaleOrder
     public string? TallyInvoiceNo { get; set; }
     public DateTime? TallyInvoiceDate { get; set; }
 
+    // Pre-close tracking from Tally (see SyncOrchestrator.RunPreCloseCheckAsync
+    // in SaleOrd.SyncAgent). Tally's own "Pre-Close" feature (Item
+    // Allocations > Reason for Pre-Close) lets a client write off some/all of
+    // a Sales Order's remaining quantity directly on the SO voucher, without
+    // ever invoicing it — independent of whatever happens to any Invoice
+    // raised against the order (even one later cancelled). Same overlay
+    // pattern as IsInvoiced: Status stays Synced, this just adds the extra
+    // fact so the UI can show "Pre-Closed" instead of a plain "Synced" that
+    // never actually resolves.
+    public decimal PreCloseQty { get; set; }
+    public DateTime? PreCloseDate { get; set; }
+    public string? PreCloseReason { get; set; }
+    public bool IsFullyPreClosed { get; set; }
+
     public Company? Company { get; set; }
     public Ledger? Ledger { get; set; }
     public AppUser? CreatedBy { get; set; }

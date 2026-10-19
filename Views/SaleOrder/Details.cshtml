@@ -14,16 +14,22 @@
 
 @{
     // A Synced order that's since been invoiced in Tally reads as
-    // "Invoiced", not "Synced" — same rule as the order list/dashboard.
+    // "Invoiced", not "Synced" — same rule as the order list/dashboard. One
+    // whose remaining qty was instead pre-closed in Tally (never invoiced
+    // at all — see SaleOrd.SyncAgent's RunPreCloseCheckAsync) reads as
+    // "Pre-Closed" rather than sitting as a dead-but-unresolved "Synced".
     string statusLabel = Model.Status == SaleOrd.Models.Domain.OrderStatus.Synced && Model.IsInvoiced
-        ? "Invoiced" : Model.Status.ToString();
+        ? "Invoiced"
+        : Model.Status == SaleOrd.Models.Domain.OrderStatus.Synced && Model.IsFullyPreClosed
+            ? "Pre-Closed" : Model.Status.ToString();
     string statusClass = statusLabel switch
     {
-        "Pending"  => "warning",
-        "Synced"   => "success",
-        "Invoiced" => "primary",
-        "Error"    => "danger",
-        _          => "secondary"
+        "Pending"    => "warning",
+        "Synced"     => "success",
+        "Invoiced"   => "primary",
+        "Pre-Closed" => "secondary",
+        "Error"      => "danger",
+        _            => "secondary"
     };
 }
 
@@ -87,6 +93,16 @@
                 </div>
             </div>
         }
+        @if (Model.PreCloseQty > 0)
+        {
+            <div class="col-6">
+                <div class="small text-muted">Pre-Closed Qty</div>
+                <div class="fw-semibold text-secondary">@Model.PreCloseQty.ToString("0.###")
+                    @if (Model.PreCloseDate.HasValue)
+                    { <span class="text-muted fw-normal small">(@Model.PreCloseDate.Value.ToString("dd-MMM-yy"))</span> }
+                </div>
+            </div>
+        }
         @if (Model.EditDeadline.HasValue && !Model.IsInvoiced)
         {
             bool editable = DateTime.Now <= Model.EditDeadline.Value;
@@ -110,6 +126,12 @@
     {
         <div class="alert alert-success mt-2 mb-0 py-2 small">
             <i class="bi bi-check-circle-fill me-1"></i>This order has been invoiced in Tally. It cannot be edited.
+        </div>
+    }
+    @if (Model.IsFullyPreClosed)
+    {
+        <div class="alert alert-secondary mt-2 mb-0 py-2 small">
+            <i class="bi bi-slash-circle me-1"></i>The remaining quantity on this order has been pre-closed in Tally — it will not be invoiced further.
         </div>
     }
     @if (Model.Status.ToString() == "Error" && !string.IsNullOrEmpty(Model.SyncError))

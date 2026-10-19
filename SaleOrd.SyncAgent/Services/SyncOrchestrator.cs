@@ -33,9 +33,29 @@ public class SyncOrchestrator
     private System.Threading.Timer? _masterTimer;
     private System.Threading.Timer? _orderTimer;
     private System.Threading.Timer? _ratesTimer;
+    private System.Threading.Timer? _precloseTimer;
     private AgentConfig _config = new();
     private string _connString = "";
     private volatile bool _running;
+
+    // Set for the whole time Rates sync either wants or holds the lock —
+    // Master/Order check this BEFORE even attempting to acquire the lock
+    // and skip their own tick outright if it's set, rather than competing
+    // for it. This is what makes Rates sync's priority real: without it,
+    // Rates only gets a lock the instant nothing else happens to be
+    // grabbing it right then, which a short Order-push interval (e.g. 2
+    // minutes) can starve out almost indefinitely (confirmed on a client
+    // install — "another sync is already in progress" on nearly every
+    // Rates poll for days). Master/Order skipping one tick costs at most
+    // their own interval (a couple of minutes) — cheap — versus Rates
+    // sync's own long-interval, easy-to-starve schedule.
+    private volatile bool _ratesWantsLock;
+
+    // Same purpose/reasoning as _ratesWantsLock, for the pre-close check
+    // (RunPreCloseCheckAsync) — it's its own always-on background job (not
+    // gated behind the opt-in Rates sync setting), so it needs its own
+    // intent flag rather than reusing _ratesWantsLock.
+    private volatile bool _preCloseWantsLock;
 
     public event EventHandler<StatusEventArgs>? StatusChanged;
 
@@ -64,30 +84,66 @@ public class SyncOrchestrator
         _masterTimer?.Dispose();
         _orderTimer?.Dispose();
         _ratesTimer?.Dispose();
+        _precloseTimer?.Dispose();
         _ratesTimer = null;
+        _precloseTimer = null;
 
         // Master sync uses the non-blocking skip-if-busy form — if it loses
         // the race to a still-running order cycle, the next scheduled tick
         // (a few minutes away) tries again, so nothing is really lost.
         //
-        // Order push does NOT — losing a scheduled push cycle outright
-        // (rather than just running it a bit late) means an order can sit
-        // unsynced for a full extra interval, which is the actual client-
-        // facing symptom ("SO push nahi ho rahe"). blocking:true makes it
-        // wait for master sync to finish instead of skipping, so every
-        // scheduled order cycle is guaranteed to actually run eventually.
-        _masterTimer = new System.Threading.Timer(async _ => await SafeRun(RunMasterSyncAsync), null, 0, masterMs);
-        _orderTimer  = new System.Threading.Timer(async _ => await SafeRun(RunOrderCycleAsync, blocking: true), null, 2000, orderMs);
+        // Order push does NOT normally skip — losing a scheduled push cycle
+        // outright (rather than just running it a bit late) means an order
+        // can sit unsynced for a full extra interval, which is the actual
+        // client-facing symptom ("SO push nahi ho rahe"). blocking:true
+        // makes it wait for whatever's running to finish instead of
+        // skipping, so every scheduled order cycle is guaranteed to
+        // actually run eventually. The one exception is Rates sync wanting
+        // the lock (_ratesWantsLock) — see that field's comment for why
+        // both cycles step aside for it specifically rather than compete.
+        _masterTimer = new System.Threading.Timer(async _ =>
+        {
+            if (_ratesWantsLock) { _logger.Info("Skipping Master sync this tick — Rates sync has priority."); return; }
+            if (_preCloseWantsLock) { _logger.Info("Skipping Master sync this tick — Pre-close check has priority."); return; }
+            await SafeRun(RunMasterSyncAsync, "Master sync");
+        }, null, 0, masterMs);
+        _orderTimer = new System.Threading.Timer(async _ =>
+        {
+            if (_ratesWantsLock) { _logger.Info("Skipping Order cycle this tick — Rates sync has priority, will retry next cycle."); return; }
+            if (_preCloseWantsLock) { _logger.Info("Skipping Order cycle this tick — Pre-close check has priority, will retry next cycle."); return; }
+            await SafeRun(RunOrderCycleAsync, "Order cycle", blocking: true);
+        }, null, 2000, orderMs);
 
         // Rates sync stays opt-in (0 = off, manual "Sync Rates" button only)
         // — it's the slow one (full historical backfill on first run), so it
         // gets the same non-blocking skip-if-busy treatment as master sync
         // rather than blocking anything time-sensitive.
+        //
+        // The timer itself now polls frequently (at most every 10 minutes,
+        // or the configured interval if that's shorter) instead of firing
+        // exactly once per configured interval — RunVoucherInventorySyncAsync
+        // checks real history (SyncLogs) to decide per-company whether a
+        // sync is actually due, so a poll finding nothing due yet is a cheap
+        // no-op. With the old one-shot-per-interval timer, a single bad-
+        // timing moment (Tally happened to be unreachable right when a
+        // 24h timer fired) cost a WHOLE day with no retry — confirmed on a
+        // client install where LastSyncedAt gaps of a week or more showed up
+        // in VoucherInventoryEntries despite a daily interval being
+        // configured. Polling this often means the same bad moment now
+        // costs minutes, not days.
         if (config.VoucherRatesSyncIntervalMinutes > 0)
         {
-            var ratesMs = config.VoucherRatesSyncIntervalMinutes * 60_000;
-            _ratesTimer = new System.Threading.Timer(async _ => await SafeRun(RunVoucherInventorySyncAsync), null, 5000, ratesMs);
+            var pollMs = Math.Min(config.VoucherRatesSyncIntervalMinutes, 10) * 60_000;
+            _ratesTimer = new System.Threading.Timer(async _ => await RunRatesSyncPrioritizedAsync(manual: false), null, 5000, pollMs);
         }
+
+        // Pre-close check (RunPreCloseCheckAsync) — always on, unlike Rates
+        // sync, since it's a correctness fix for the order-status display
+        // rather than an optional heavy backfill. Polls every 15 minutes;
+        // RunPreCloseCheckAsync's own per-company due-check (hourly, against
+        // SyncLogs) decides whether a poll actually needs to hit Tally, same
+        // pattern as RunVoucherInventorySyncAsync.
+        _precloseTimer = new System.Threading.Timer(async _ => await RunPreCloseCheckPrioritizedAsync(), null, 8000, 15 * 60_000);
 
         NextMasterSyncAt = DateTime.Now.AddMilliseconds(masterMs);
         NextOrderCycleAt = DateTime.Now.AddMilliseconds(2000 + orderMs);
@@ -102,9 +158,11 @@ public class SyncOrchestrator
         _masterTimer?.Dispose();
         _orderTimer?.Dispose();
         _ratesTimer?.Dispose();
+        _precloseTimer?.Dispose();
         _masterTimer = null;
         _orderTimer = null;
         _ratesTimer = null;
+        _precloseTimer = null;
         _logger.Info("Agent stopped.");
         RaiseStatus();
     }
@@ -132,7 +190,7 @@ public class SyncOrchestrator
         {
             await RunMasterSyncAsync();
             await RunOrderCycleAsync();
-        }, blocking: true);
+        }, "Manual sync (Master + Order)", blocking: true);
     }
 
     // Manual "Sync Rates" — the voucher-inventory (last-sale-rate) backfill,
@@ -141,22 +199,159 @@ public class SyncOrchestrator
     // up ledgers/items/godowns or starving order push. Skip-if-busy like
     // master sync — it's an on-demand convenience sync, not something that
     // needs to guarantee running on every click.
-    public async Task RunRatesSyncNowAsync()
+    public async Task RunRatesSyncNowAsync() => await RunRatesSyncPrioritizedAsync(manual: true);
+
+    // _ratesWantsLock is set for the ENTIRE attempt — from before the lock
+    // is even requested until after it's released — so Master/Order see the
+    // intent and step aside (see their timer callbacks in Start()) instead
+    // of racing Rates sync for it. Manual runs (the "Sync Rates" button)
+    // block for the lock like RunNowAsync does; the timer-driven poll only
+    // waits up to 3 minutes so a stuck run elsewhere can't wedge it forever.
+    private async Task RunRatesSyncPrioritizedAsync(bool manual)
     {
-        await SafeRun(RunVoucherInventorySyncAsync);
+        _ratesWantsLock = true;
+        try
+        {
+            if (manual)
+                await SafeRun(RunVoucherInventorySyncAsync, "Rates sync (manual)", blocking: true);
+            else
+                await SafeRun(RunVoucherInventorySyncAsync, "Rates sync", waitTimeout: TimeSpan.FromMinutes(3));
+        }
+        finally
+        {
+            _ratesWantsLock = false;
+        }
     }
 
-    private async Task SafeRun(Func<Task> job, bool blocking = false)
+    // Timer-driven poll only, so bounded wait (same reasoning as Rates
+    // sync's timer path) rather than blocking — a stuck run elsewhere can't
+    // wedge this forever, and the next 15-minute poll just tries again.
+    private async Task RunPreCloseCheckPrioritizedAsync()
+    {
+        _preCloseWantsLock = true;
+        try
+        {
+            await SafeRun(RunPreCloseCheckAsync, "Pre-close check", waitTimeout: TimeSpan.FromMinutes(3));
+        }
+        finally
+        {
+            _preCloseWantsLock = false;
+        }
+    }
+
+    // Detects Tally-side "Pre-Close" on a pushed Sales Order's remaining
+    // quantity (see TallyService.GetOrderPreCloseDataAsync for the full
+    // reasoning) — a Synced order whose remaining qty gets pre-closed in
+    // Tally previously had nothing ever check its own SO voucher again, so
+    // it sat as plain "Synced" forever even once genuinely dead. Due-checked
+    // per company against SyncLogs (SyncType="PreCloseCheck"), same pattern
+    // as RunVoucherInventorySyncAsync — polled every 15 minutes (see
+    // Start()) but only actually hits Tally once an hour per company.
+    private async Task RunPreCloseCheckAsync()
+    {
+        var companies = await _sql.GetActiveCompaniesAsync(_connString);
+        var (reachable, openInTally) = await _tally.CheckStatusAsync(_config.TallyUrl);
+        if (!reachable)
+        {
+            _logger.Warn("Pre-close check skipped — Tally unreachable.");
+            return;
+        }
+
+        var toSync = companies.Where(c => openInTally.Any(o =>
+            string.Equals(Norm(o), Norm(c.TallyCompanyName), StringComparison.OrdinalIgnoreCase))).ToList();
+        if (toSync.Count == 0) return;
+
+        var settings = await _sql.GetAppSettingsAsync(_connString);
+        var voucherType = settings.TryGetValue("DefaultVoucherType", out var vt) ? vt : "Sales Order";
+
+        const int dueMinutes = 60;
+        foreach (var company in toSync)
+        {
+            var lastSuccess = await _sql.GetLastSuccessfulSyncAsync(_connString, company.CompanyId, "PreCloseCheck");
+            var due = lastSuccess == null || (DateTime.Now - lastSuccess.Value).TotalMinutes >= dueMinutes;
+            if (!due) continue;
+
+            try
+            {
+                var orders = await _sql.GetOrdersForPreCloseCheckAsync(_connString, company.CompanyId);
+                if (orders.Count == 0)
+                {
+                    await _sql.InsertSyncLogAsync(_connString, company.CompanyId, "PreCloseCheck", true, "No Synced orders to check.");
+                    continue;
+                }
+
+                var fromDate = orders.Min(o => o.OrderDate);
+                var records = await _tally.GetOrderPreCloseDataAsync(_config.TallyUrl, company.TallyCompanyName, voucherType, fromDate);
+
+                int updated = 0;
+                foreach (var order in orders)
+                {
+                    var matches = records.Where(r =>
+                        string.Equals(r.OrderNo, order.OrderNo, StringComparison.OrdinalIgnoreCase)).ToList();
+                    if (matches.Count == 0) continue;
+
+                    var preCloseQty = matches.Sum(m => m.PreCloseQty);
+                    var orderedQty  = order.Items.Sum(it => it.Qty);
+                    var isFullyPreClosed = orderedQty > 0 && preCloseQty >= orderedQty;
+                    var preCloseDate = matches.Where(m => m.PreCloseDate.HasValue).Select(m => m.PreCloseDate!.Value)
+                        .DefaultIfEmpty().Max();
+                    var reason = matches.Select(m => m.ClosureReason).FirstOrDefault(r => !string.IsNullOrWhiteSpace(r));
+
+                    await _sql.UpdatePreCloseStatusAsync(_connString, order.SaleOrderId, preCloseQty,
+                        preCloseDate == default ? null : preCloseDate, reason, isFullyPreClosed);
+                    updated++;
+                    _logger.Info($"[{company.CompanyName}] Order {order.OrderNo}: Tally pre-close qty {preCloseQty}/{orderedQty}" +
+                        (isFullyPreClosed ? " (fully pre-closed)." : "."));
+                }
+
+                await _sql.InsertSyncLogAsync(_connString, company.CompanyId, "PreCloseCheck", true,
+                    $"{orders.Count} order(s) checked, {updated} updated.");
+            }
+            catch (Exception ex)
+            {
+                await _sql.InsertSyncLogAsync(_connString, company.CompanyId, "PreCloseCheck", false, ex.Message);
+                _logger.Error($"Pre-close check failed for {company.CompanyName}", ex);
+            }
+        }
+    }
+
+    // jobName + the Stopwatch below exist purely so the log is readable —
+    // previously there was no "this cycle is done" line at all, just
+    // whatever the job's own internal Info lines happened to say, so from
+    // the log alone it was impossible to tell whether a cycle had actually
+    // finished, was still running, or had silently died. Every path out of
+    // this method (skipped, succeeded, threw) now ends with exactly one
+    // "=== End of ... ===" line carrying the elapsed time.
+    private async Task SafeRun(Func<Task> job, string jobName, bool blocking = false, TimeSpan? waitTimeout = null)
     {
         if (blocking)
         {
             await _lock.WaitAsync();
         }
-        else if (!_lock.Wait(0))
+        else
         {
-            _logger.Info("Skipping cycle — another sync is already in progress.");
-            return;
+            // waitTimeout gives a non-blocking job a real (if bounded)
+            // chance at the lock instead of an instant win-or-skip check —
+            // Wait(0) against a short Order-push interval (e.g. 2 minutes)
+            // that's often mid-cycle means an instant check loses almost
+            // every single time, not occasionally. Confirmed on a client
+            // install where Rates sync logged "another sync is already in
+            // progress" on essentially every poll for days, despite Order
+            // push cycles themselves being short — the lock just kept
+            // getting re-taken between Rates' individual Wait(0) attempts.
+            var acquired = waitTimeout.HasValue
+                ? await _lock.WaitAsync(waitTimeout.Value)
+                : _lock.Wait(0);
+            if (!acquired)
+            {
+                _logger.Info($"Skipping {jobName} — another sync is already in progress.");
+                return;
+            }
         }
+
+        _logger.Info($"=== Start of {jobName} ===");
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        var ok = true;
         try
         {
             RaiseStatus(isSyncing: true);
@@ -164,14 +359,20 @@ public class SyncOrchestrator
         }
         catch (Exception ex)
         {
+            ok = false;
             _logger.Error("Sync cycle failed unexpectedly", ex);
         }
         finally
         {
+            sw.Stop();
+            _logger.Info($"=== End of {jobName} — {(ok ? "completed" : "failed")} in {FormatElapsed(sw.Elapsed)} ===");
             _lock.Release();
             RaiseStatus();
         }
     }
+
+    private static string FormatElapsed(TimeSpan t) =>
+        t.TotalMinutes >= 1 ? $"{(int)t.TotalMinutes}m {t.Seconds}s" : $"{t.TotalSeconds:0.0}s";
 
     private async Task RunMasterSyncAsync()
     {
@@ -276,6 +477,12 @@ public class SyncOrchestrator
         var (reachable, openInTally) = await _tally.CheckStatusAsync(_config.TallyUrl);
         if (!reachable)
         {
+            // No SQL row for this one — now that this whole method is polled
+            // every few minutes (see Start()), a Tally-unreachable moment is
+            // cheap and self-healing (the next poll just tries again), so
+            // logging every single occurrence to SyncLogs would just be
+            // noise (potentially dozens of rows overnight while Tally's
+            // closed). agent.log still has it if anyone needs to look.
             _logger.Warn("Rate sync skipped — Tally unreachable.");
             return;
         }
@@ -288,6 +495,24 @@ public class SyncOrchestrator
             _logger.Warn($"Rate sync skipped — no mapped company currently open in Tally. Open: [{string.Join(", ", openInTally)}]");
             return;
         }
+
+        // Per-company "is it actually due yet" — this method is now polled
+        // every few minutes regardless of the configured interval (see
+        // Start()'s comment), so without this check every poll would just
+        // re-sync every open company every few minutes, defeating the whole
+        // point of having an interval. Checked against real history
+        // (SyncLogs), not an in-memory timestamp, so it's correct across
+        // Agent restarts too — a restart doesn't reset the clock.
+        var dueCompanies = new List<Company>();
+        foreach (var c in toSync)
+        {
+            var lastSuccess = await _sql.GetLastSuccessfulSyncAsync(_connString, c.CompanyId, "RateSync");
+            var due = lastSuccess == null || (DateTime.Now - lastSuccess.Value).TotalMinutes >= _config.VoucherRatesSyncIntervalMinutes;
+            if (due) dueCompanies.Add(c);
+        }
+        toSync = dueCompanies;
+
+        if (toSync.Count == 0) return; // nothing due yet this poll — expected most of the time, not worth a log line
 
         for (int i = 0; i < toSync.Count; i++)
         {
@@ -350,6 +575,7 @@ public class SyncOrchestrator
         var voucherType    = Setting("DefaultVoucherType", "Sales Order");
         var fssaiUdfField  = settings.TryGetValue("TallyFssaiUdfField", out var fu) ? fu : null;
         var zoneUdfField   = settings.TryGetValue("TallyZoneUdfField", out var zu) ? zu : null;
+        var soLastRateUdfField = settings.TryGetValue("TallySOLastRateUdfField", out var su) ? su : null;
 
         int pushed = 0, failed = 0, invoiced = 0, partiesPushed = 0, partiesFailed = 0;
         var companyList = companies.ToList();
@@ -365,11 +591,24 @@ public class SyncOrchestrator
             {
                 var order = pending[i];
                 var isAlter = !string.IsNullOrEmpty(order.TallyVoucherNo);
+
+                // Only bother with the lookup when the client actually has
+                // this UDF configured — most installs don't, so this is a
+                // no-op query-skip for them.
+                if (!string.IsNullOrWhiteSpace(soLastRateUdfField) && order.Items.Count > 0)
+                {
+                    var lastRates = await _sql.GetLastSaleRatesAsync(_connString, company.CompanyId,
+                        order.LedgerId, order.Items.Select(it => it.StockItemId));
+                    foreach (var it in order.Items)
+                        if (lastRates.TryGetValue(it.StockItemId, out var r)) it.LastSaleRate = r;
+                }
+
                 _logger.Info($"[{company.CompanyName}] Pushing order {order.OrderNo} ({(isAlter ? "Alter" : "Create")})...");
                 var (success, message) = await _tally.PushSaleOrderAsync(
                     _config.TallyUrl, order, company.TallyCompanyName,
                     salesLedger, igstLedger, cgstLedger, sgstLedger,
-                    roundOffLedger, isAlter, voucherType);
+                    roundOffLedger, isAlter, voucherType, isCancel: false,
+                    soLastRateUdfField: soLastRateUdfField);
 
                 await _sql.UpdateOrderPushResultAsync(_connString, order.SaleOrderId, success,
                     success ? order.OrderNo : null, message);

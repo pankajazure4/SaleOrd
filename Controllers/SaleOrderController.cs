@@ -42,15 +42,19 @@ public class SaleOrderController : Controller
         if (visibleIds != null)
             query = query.Where(o => visibleIds.Contains(o.CreatedById));
 
-        // "Invoiced" isn't a real OrderStatus value — it's Status==Synced
-        // with IsInvoiced also true, shown as its own status everywhere the
-        // badge appears. Filtering "Synced" here means synced-but-not-yet-
-        // invoiced specifically, so the two filters stay mutually exclusive,
-        // matching what the badge itself shows for any given order.
+        // "Invoiced"/"Pre-Closed" aren't real OrderStatus values — they're
+        // Status==Synced with IsInvoiced/IsFullyPreClosed also true, shown
+        // as their own status everywhere the badge appears (see
+        // SaleOrderListVM.StatusLabel). Filtering "Synced" here means
+        // synced-but-neither-invoiced-nor-pre-closed specifically, so all
+        // three filters stay mutually exclusive, matching what the badge
+        // itself shows for any given order.
         if (string.Equals(status, "Invoiced", StringComparison.OrdinalIgnoreCase))
             query = query.Where(o => o.Status == OrderStatus.Synced && o.IsInvoiced);
+        else if (string.Equals(status, "Pre-Closed", StringComparison.OrdinalIgnoreCase))
+            query = query.Where(o => o.Status == OrderStatus.Synced && !o.IsInvoiced && o.IsFullyPreClosed);
         else if (string.Equals(status, nameof(OrderStatus.Synced), StringComparison.OrdinalIgnoreCase))
-            query = query.Where(o => o.Status == OrderStatus.Synced && !o.IsInvoiced);
+            query = query.Where(o => o.Status == OrderStatus.Synced && !o.IsInvoiced && !o.IsFullyPreClosed);
         else if (!string.IsNullOrEmpty(status) && Enum.TryParse<OrderStatus>(status, out var s))
             query = query.Where(o => o.Status == s);
 
@@ -98,6 +102,7 @@ public class SaleOrderController : Controller
                 TotalAmount = o.TotalAmount,
                 Status = o.Status,
                 IsInvoiced = o.IsInvoiced,
+                IsFullyPreClosed = o.IsFullyPreClosed,
                 CreatedByName = o.CreatedByName,
                 CreatedAt = o.CreatedAt,
                 SyncError = o.SyncError
@@ -126,11 +131,13 @@ public class SaleOrderController : Controller
         if (visibleIds != null)
             query = query.Where(o => visibleIds.Contains(o.CreatedById));
 
-        // Same "Invoiced" pseudo-status handling as Index() — see its comment.
+        // Same "Invoiced"/"Pre-Closed" pseudo-status handling as Index() — see its comment.
         if (string.Equals(status, "Invoiced", StringComparison.OrdinalIgnoreCase))
             query = query.Where(o => o.Status == OrderStatus.Synced && o.IsInvoiced);
+        else if (string.Equals(status, "Pre-Closed", StringComparison.OrdinalIgnoreCase))
+            query = query.Where(o => o.Status == OrderStatus.Synced && !o.IsInvoiced && o.IsFullyPreClosed);
         else if (string.Equals(status, nameof(OrderStatus.Synced), StringComparison.OrdinalIgnoreCase))
-            query = query.Where(o => o.Status == OrderStatus.Synced && !o.IsInvoiced);
+            query = query.Where(o => o.Status == OrderStatus.Synced && !o.IsInvoiced && !o.IsFullyPreClosed);
         else if (!string.IsNullOrEmpty(status) && Enum.TryParse<OrderStatus>(status, out var s))
             query = query.Where(o => o.Status == s);
 
@@ -148,7 +155,9 @@ public class SaleOrderController : Controller
                 o.SaleOrderId, o.OrderNo, o.LedgerName,
                 orderDate = o.OrderDate.ToString("dd MMM yyyy"),
                 o.TotalAmount,
-                status = o.Status == OrderStatus.Synced && o.IsInvoiced ? "Invoiced" : o.Status.ToString(),
+                status = o.Status == OrderStatus.Synced && o.IsInvoiced ? "Invoiced"
+                    : o.Status == OrderStatus.Synced && o.IsFullyPreClosed ? "Pre-Closed"
+                    : o.Status.ToString(),
                 o.SyncError
             })
             .ToListAsync();

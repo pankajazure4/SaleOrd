@@ -245,6 +245,16 @@
                                 (Admin &gt; Pending Parties). Left blank, the Zone is saved here but not sent to Tally.
                             </div>
                         </div>
+                        <div class="col-12">
+                            <label class="form-label small fw-semibold">Tally SO Last-Rate UDF Field</label>
+                            <input type="text" name="tallySOLastRateUdfField" class="form-control form-control-sm"
+                                   value="@ViewBag.TallySOLastRateUdfField" placeholder="e.g. UDFWTMSOVchLastSalRt (leave blank to skip)" />
+                            <div class="text-muted" style="font-size:11px">
+                                If your Tally has a custom field for a party+item's last sale rate, put its exact name here —
+                                every Sale Order push then writes that item's most recently known rate (from what this app
+                                already syncs from Tally) back into it. Leave blank to skip; this is very client-specific.
+                            </div>
+                        </div>
                     </div>
                     <button type="submit" class="btn btn-primary btn-sm mt-3">
                         <i class="bi bi-save me-1"></i>Save Order Defaults

@@ -173,6 +173,48 @@ public class TallyService
         string defaultVoucherClass = "",
         bool   isOptional         = true)
     {
+        var xml = BuildVoucherXml(invoice, companyName, defaultVoucherType, defaultBatchName, defaultVoucherClass, isOptional);
+
+        // Full request XML logged unconditionally while diagnosing pushes
+        // that fail with no LINEERROR (a bare ERRORS=1) — the request is
+        // the other half of that picture and the log has no other record
+        // of exactly what was sent for a given invoice.
+        _logger.Info($"Tally request for {invoice.InvoiceNo}:\n{xml}");
+
+        var doc = await PostXmlAsync(tallyUrl, xml);
+        if (doc == null) return (false, "Could not connect to Tally");
+
+        var rawResponse = doc.ToString();
+        _logger.Info($"Tally response for {invoice.InvoiceNo}:\n{rawResponse}");
+
+        var lineError = doc.Descendants("LINEERROR").FirstOrDefault()?.Value;
+        if (!string.IsNullOrEmpty(lineError)) return (false, lineError);
+
+        if (doc.Descendants("CREATED").FirstOrDefault()?.Value == "1") return (true, "Synced");
+        if (doc.Descendants("ALTERED").FirstOrDefault()?.Value == "1") return (true, "Updated");
+
+        // ERRORS>0 with no LINEERROR — Tally rejected the whole import
+        // without per-line detail. Seen so far on a retried push of an
+        // invoice/REMOTEID that already failed once before (this agent
+        // has no local DB, so it can't tell a genuinely-new invoice from
+        // one the API is still returning because ReportPushResultAsync is
+        // currently disabled — see SyncOrchestrator). The full request/
+        // response above are the only way to tell that apart from a new
+        // structural XML problem until that's confirmed either way.
+        return (false, rawResponse.Length > 500 ? rawResponse[..500] + "…" : rawResponse);
+    }
+
+    // Pulled out of PushSalesInvoiceAsync as its own method so it can be
+    // called on its own (no Tally connection needed) to produce a real,
+    // code-path-verified XML file for manual "Import Data" testing in
+    // Tally — exactly how the diagnostic one-off script does it.
+    public static string BuildVoucherXml(
+        SaleInvoice invoice, string companyName,
+        string defaultVoucherType  = "Sales",
+        string defaultBatchName   = "Primary Batch",
+        string defaultVoucherClass = "",
+        bool   isOptional         = true)
+    {
         var dateStr     = invoice.InvoiceDate.ToString("yyyyMMdd");
         var voucherType = string.IsNullOrWhiteSpace(invoice.VoucherType) ? defaultVoucherType : invoice.VoucherType;
         var narration   = string.IsNullOrWhiteSpace(invoice.EnteredBy)
@@ -187,18 +229,34 @@ public class TallyService
             // every RATE/AMOUNT in both sample vouchers (and the original
             // contract JSON) is 3-decimal ("6.400/Kg", "640.000"), not 2.
             var rateStr    = $"{item.Rate:F3}/{item.Unit}";
-            var actualQty  = $" {item.ActualQty:F3} {item.Unit}";
-            var billedQty  = $" {item.BilledQty:F3} {item.Unit}";
+            // Trimmed, not fixed-3-decimal — a real Tally export of a
+            // pushed voucher shows whole-number quantities as plain "2",
+            // never "2.000". "0.###" matches that (and still allows up to
+            // 3 decimals for a genuinely fractional quantity).
+            var actualQty  = $" {item.ActualQty.ToString("0.###")} {item.Unit}";
+            var billedQty  = $" {item.BilledQty.ToString("0.###")} {item.Unit}";
             var batchName  = string.IsNullOrWhiteSpace(item.BatchName) ? defaultBatchName : item.BatchName;
 
             var batchXml = string.Empty;
             if (!string.IsNullOrWhiteSpace(item.GodownName))
             {
+                // INDENTNO/ORDERNO/TRACKINGNUMBER — Tally's reserved "Any/Not
+                // Applicable" sentinel (the raw 0x04 control char, written as
+                // the literal "&#4;" reference — NOT run through Escape(),
+                // which would turn "&" into "&amp;" and defeat the whole
+                // point). Present on every real export even when this item
+                // has no order/indent/tracking link at all, so sent
+                // unconditionally rather than only when we'd have a real
+                // value for them (we never do — this API has no such concept).
                 batchXml = $@"
               <BATCHALLOCATIONS.LIST>
                 <GODOWNNAME>{Escape(item.GodownName)}</GODOWNNAME>
                 <BATCHNAME>{Escape(batchName)}</BATCHNAME>
                 <DESTINATIONGODOWNNAME>{Escape(item.GodownName)}</DESTINATIONGODOWNNAME>
+                <INDENTNO>&#4; Not Applicable</INDENTNO>
+                <ORDERNO>&#4; Not Applicable</ORDERNO>
+                <TRACKINGNUMBER>&#4; Not Applicable</TRACKINGNUMBER>
+                <DYNAMICCSTISCLEARED>No</DYNAMICCSTISCLEARED>
                 <AMOUNT>{item.Amount:F3}</AMOUNT>
                 <ACTUALQTY>{actualQty}</ACTUALQTY>
                 <BILLEDQTY>{billedQty}</BILLEDQTY>
@@ -210,24 +268,39 @@ public class TallyService
             var allocationsXml = new StringBuilder();
             foreach (var alloc in item.AccountingAllocations)
             {
+                // Every field below (GSTCLASS through ISCAPVATNOTCLAIMED,
+                // and the SERVICETAXDETAILS/BANKALLOCATIONS/INPUTCRALLOCS
+                // tag names) confirmed against a real exported voucher —
+                // this block used to be missing 8 fields and had 3 typo'd
+                // tag names (SERVICETATXDETAILS, BANKALLOCATION singular,
+                // INPUTCRALOCS) that don't match any real Tally field name.
                 allocationsXml.Append($@"
               <ACCOUNTINGALLOCATIONS.LIST>
                 <LEDGERNAME>{Escape(alloc.LedgerName)}</LEDGERNAME>
+                <GSTCLASS>&#4; Not Applicable</GSTCLASS>
                 <ISDEEMEDPOSITIVE>No</ISDEEMEDPOSITIVE>
                 <LEDGERFROMITEM>No</LEDGERFROMITEM>
                 <REMOVEZEROENTRIES>No</REMOVEZEROENTRIES>
                 <ISPARTYLEDGER>No</ISPARTYLEDGER>
                 <GSTOVERRIDDEN>No</GSTOVERRIDDEN>
+                <ISGSTASSESSABLEVALUEOVERRIDDEN>No</ISGSTASSESSABLEVALUEOVERRIDDEN>
+                <STRDISGSTAPPLICABLE>No</STRDISGSTAPPLICABLE>
+                <STRDGSTISPARTYLEDGER>No</STRDGSTISPARTYLEDGER>
+                <STRDGSTISDUTYLEDGER>No</STRDGSTISDUTYLEDGER>
+                <CONTENTNEGISPOS>No</CONTENTNEGISPOS>
+                <ISLASTDEEMEDPOSITIVE>No</ISLASTDEEMEDPOSITIVE>
+                <ISCAPVATTAXALTERED>No</ISCAPVATTAXALTERED>
+                <ISCAPVATNOTCLAIMED>No</ISCAPVATNOTCLAIMED>
                 <AMOUNT>{alloc.Amount:F3}</AMOUNT>
-                <SERVICETATXDETAILS.LIST></SERVICETATXDETAILS.LIST>
+                <SERVICETAXDETAILS.LIST></SERVICETAXDETAILS.LIST>
                 <CATEGORYALLOCATIONS.LIST></CATEGORYALLOCATIONS.LIST>
-                <BANKALLOCATION.LIST></BANKALLOCATION.LIST>
+                <BANKALLOCATIONS.LIST></BANKALLOCATIONS.LIST>
                 <BILLALLOCATIONS.LIST></BILLALLOCATIONS.LIST>
                 <INTERESTCOLLECTION.LIST></INTERESTCOLLECTION.LIST>
                 <OLDAUDITENTRIES.LIST></OLDAUDITENTRIES.LIST>
                 <ACCOUNTAUDITENTRIES.LIST></ACCOUNTAUDITENTRIES.LIST>
                 <AUDITENTRIES.LIST></AUDITENTRIES.LIST>
-                <INPUTCRALOCS.LIST></INPUTCRALOCS.LIST>
+                <INPUTCRALLOCS.LIST></INPUTCRALLOCS.LIST>
                 <DUTYHEADDETAILS.LIST></DUTYHEADDETAILS.LIST>
                 <RATEDETAILS.LIST></RATEDETAILS.LIST>
                 <REFVOUCHERDETAILS.LIST></REFVOUCHERDETAILS.LIST>
@@ -262,6 +335,24 @@ public class TallyService
         // amounts + sum of voucher-level ledgerEntries amounts).
         var partyAmount = invoice.Items.Sum(i => i.Amount) + invoice.LedgerEntries.Sum(l => l.Amount);
 
+        // Credit period on the bill-wise reference — confirmed shape from a
+        // real Tally export: BILLCREDITPERIOD carries BOTH a JD-encoded due
+        // date (invoice date + N days, Tally's own day-count format — see
+        // TallyJd) AND the plain "N Days" text, not just the day count on
+        // its own. invoice.CreditDays comes in as free text like "90 days"
+        // / "30 Days" (Siena Bathroom's API) — only the leading number
+        // matters, the rest is discarded and rebuilt in Tally's own casing.
+        var creditDaysMatch = invoice.CreditDays != null ? System.Text.RegularExpressions.Regex.Match(invoice.CreditDays, @"\d+") : null;
+        var billCreditPeriodXml = "";
+        if (creditDaysMatch is { Success: true } && int.TryParse(creditDaysMatch.Value, out var creditDays) && creditDays > 0)
+        {
+            var dueDate = invoice.InvoiceDate.AddDays(creditDays);
+            var jd = TallyJd(dueDate);
+            var p = $"{creditDays} Days";
+            billCreditPeriodXml = $@"
+                <BILLCREDITPERIOD JD=""{jd}"" P=""{p}"">{p}</BILLCREDITPERIOD>";
+        }
+
         // Bill-wise reference on the party's own entry — confirmed present
         // on every real voucher sampled, registered and cash-sale party
         // alike, so treated as always-required rather than optional.
@@ -271,7 +362,7 @@ public class TallyService
         // the voucher's real number, not a separate reference.
         var billAllocXml = $@"
               <BILLALLOCATIONS.LIST>
-                <NAME>{Escape(invoice.InvoiceNo)}</NAME>
+                <NAME>{Escape(invoice.InvoiceNo)}</NAME>{billCreditPeriodXml}
                 <BILLTYPE>New Ref</BILLTYPE>
                 <TDSDEDUCTEEISSPECIALRATE>No</TDSDEDUCTEEISSPECIALRATE>
                 <AMOUNT>-{partyAmount:F3}</AMOUNT>
@@ -279,26 +370,37 @@ public class TallyService
                 <STBILLCATEGORIES.LIST></STBILLCATEGORIES.LIST>
               </BILLALLOCATIONS.LIST>";
 
+        // Same confirmed-against-a-real-export field set/tag-name fixes as
+        // the item-level ACCOUNTINGALLOCATIONS.LIST above.
         var ledgersXml = new StringBuilder();
         ledgersXml.Append($@"
             <LEDGERENTRIES.LIST>
               <OLDAUDITENTRYIDS.LIST TYPE=""Number""><OLDAUDITENTRYIDS>-1</OLDAUDITENTRYIDS></OLDAUDITENTRYIDS.LIST>
               <LEDGERNAME>{Escape(invoice.PartyLedgerName)}</LEDGERNAME>
+              <GSTCLASS>&#4; Not Applicable</GSTCLASS>
               <ISDEEMEDPOSITIVE>Yes</ISDEEMEDPOSITIVE>
               <LEDGERFROMITEM>No</LEDGERFROMITEM>
               <REMOVEZEROENTRIES>No</REMOVEZEROENTRIES>
               <ISPARTYLEDGER>Yes</ISPARTYLEDGER>
               <GSTOVERRIDDEN>No</GSTOVERRIDDEN>
+              <ISGSTASSESSABLEVALUEOVERRIDDEN>No</ISGSTASSESSABLEVALUEOVERRIDDEN>
+              <STRDISGSTAPPLICABLE>No</STRDISGSTAPPLICABLE>
+              <STRDGSTISPARTYLEDGER>No</STRDGSTISPARTYLEDGER>
+              <STRDGSTISDUTYLEDGER>No</STRDGSTISDUTYLEDGER>
+              <CONTENTNEGISPOS>No</CONTENTNEGISPOS>
               <ISLASTDEEMEDPOSITIVE>Yes</ISLASTDEEMEDPOSITIVE>
+              <ISCAPVATTAXALTERED>No</ISCAPVATTAXALTERED>
+              <ISCAPVATNOTCLAIMED>No</ISCAPVATNOTCLAIMED>
               <AMOUNT>-{partyAmount:F3}</AMOUNT>
-              <SERVICETATXDETAILS.LIST></SERVICETATXDETAILS.LIST>
-              <BANKALLOCATION.LIST></BANKALLOCATION.LIST>
+              <SERVICETAXDETAILS.LIST></SERVICETAXDETAILS.LIST>
+              <CATEGORYALLOCATIONS.LIST></CATEGORYALLOCATIONS.LIST>
+              <BANKALLOCATIONS.LIST></BANKALLOCATIONS.LIST>
               {billAllocXml}
               <INTERESTCOLLECTION.LIST></INTERESTCOLLECTION.LIST>
               <OLDAUDITENTRIES.LIST></OLDAUDITENTRIES.LIST>
               <ACCOUNTAUDITENTRIES.LIST></ACCOUNTAUDITENTRIES.LIST>
               <AUDITENTRIES.LIST></AUDITENTRIES.LIST>
-              <INPUTCRALOCS.LIST></INPUTCRALOCS.LIST>
+              <INPUTCRALLOCS.LIST></INPUTCRALLOCS.LIST>
               <DUTYHEADDETAILS.LIST></DUTYHEADDETAILS.LIST>
               <RATEDETAILS.LIST></RATEDETAILS.LIST>
               <REFVOUCHERDETAILS.LIST></REFVOUCHERDETAILS.LIST>
@@ -314,6 +416,20 @@ public class TallyService
         // amount (e.g. a discount) is a debit line (ISDEEMEDPOSITIVE=Yes).
         foreach (var entry in invoice.LedgerEntries)
             ledgersXml.Append(GenericLedgerEntry(entry.LedgerName, entry.Amount));
+
+        // Customer's own Local Purchase Order ref — "Order No(s)" / "Date"
+        // on Tally's Party Details screen, confirmed from a real screenshot
+        // AND a real non-empty INVOICEORDERLIST.LIST export (exactly these
+        // 2 fields, no ORDERTYPE — an earlier version of this guessed
+        // ORDERTYPE="Purchase Order" in here; dropped once the real export
+        // showed it isn't actually part of this block). BASICORDERDATE is
+        // the INVOICE's own date, not a separate LPO date (the API doesn't
+        // send one).
+        var invoiceOrderListXml = string.IsNullOrWhiteSpace(invoice.LpoNumber) ? "" : $@"
+            <INVOICEORDERLIST.LIST>
+              <BASICORDERDATE>{dateStr}</BASICORDERDATE>
+              <BASICPURCHASEORDERNO>{Escape(invoice.LpoNumber)}</BASICPURCHASEORDERNO>
+            </INVOICEORDERLIST.LIST>";
 
         var partyTrn      = invoice.PartyTRN?.Trim() ?? "";
         var partyState    = invoice.PartyState?.Trim() ?? "";
@@ -387,9 +503,14 @@ public class TallyService
             <ISINVOICE>Yes</ISINVOICE>
             <ISOPTIONAL>{(isOptional ? "Yes" : "No")}</ISOPTIONAL>
             <HASDISCOUNTS>No</HASDISCOUNTS>
-            {string.Concat(invoice.Udf.Select(kv => $@"
-            <UDF:{kv.Key}>{Escape(kv.Value)}</UDF:{kv.Key}>"))}
-            {itemsXml}
+            {string.Concat(invoice.Udf
+                // SrpCode (the dedicated field, when the API sends it)
+                // takes priority over a same-named entry in the open Udf
+                // dict — avoids pushing VCHAGENTNAMESTOUDF twice.
+                .Where(kv => !(string.Equals(kv.Key, "vchAgentNameStoUDf", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(invoice.SrpCode)))
+                .Select(kv => BuildUdfXml(kv.Key, kv.Value)))}
+            {(string.IsNullOrWhiteSpace(invoice.SrpCode) ? "" : BuildUdfXml("vchAgentNameStoUDf", invoice.SrpCode))}
+            {itemsXml}{invoiceOrderListXml}
             {ledgersXml}
             <CONTRITRANS.LIST></CONTRITRANS.LIST>
             <GST.LIST></GST.LIST>
@@ -401,54 +522,45 @@ public class TallyService
   </BODY>
 </ENVELOPE>";
 
-        // Full request XML logged unconditionally while diagnosing pushes
-        // that fail with no LINEERROR (a bare ERRORS=1) — the request is
-        // the other half of that picture and the log has no other record
-        // of exactly what was sent for a given invoice.
-        _logger.Info($"Tally request for {invoice.InvoiceNo}:\n{xml}");
-
-        var doc = await PostXmlAsync(tallyUrl, xml);
-        if (doc == null) return (false, "Could not connect to Tally");
-
-        var rawResponse = doc.ToString();
-        _logger.Info($"Tally response for {invoice.InvoiceNo}:\n{rawResponse}");
-
-        var lineError = doc.Descendants("LINEERROR").FirstOrDefault()?.Value;
-        if (!string.IsNullOrEmpty(lineError)) return (false, lineError);
-
-        if (doc.Descendants("CREATED").FirstOrDefault()?.Value == "1") return (true, "Synced");
-        if (doc.Descendants("ALTERED").FirstOrDefault()?.Value == "1") return (true, "Updated");
-
-        // ERRORS>0 with no LINEERROR — Tally rejected the whole import
-        // without per-line detail. Seen so far on a retried push of an
-        // invoice/REMOTEID that already failed once before (this agent
-        // has no local DB, so it can't tell a genuinely-new invoice from
-        // one the API is still returning because ReportPushResultAsync is
-        // currently disabled — see SyncOrchestrator). The full request/
-        // response above are the only way to tell that apart from a new
-        // structural XML problem until that's confirmed either way.
-        return (false, rawResponse.Length > 500 ? rawResponse[..500] + "…" : rawResponse);
+        return xml;
     }
 
+    // ROUNDTYPE/METHODTYPE deliberately left out — a real export shows
+    // these (e.g. METHODTYPE "VAT" vs "As Flat Rate"), but they're specific
+    // to what KIND of ledger line this is, which the API's open
+    // ledgerEntries array doesn't tell us; guessing one risks being wrong
+    // more often than Tally tolerates the field being absent. Everything
+    // else below (including REMOVEZEROENTRIES=Yes, confirmed on both the
+    // VAT and Round Off lines in that same export — unlike the party
+    // entry's own No) is confirmed against that real export.
     private static string GenericLedgerEntry(string ledgerName, decimal amount) => $@"
             <LEDGERENTRIES.LIST>
               <OLDAUDITENTRYIDS.LIST TYPE=""Number""><OLDAUDITENTRYIDS>-1</OLDAUDITENTRYIDS></OLDAUDITENTRYIDS.LIST>
               <LEDGERNAME>{Escape(ledgerName)}</LEDGERNAME>
+              <GSTCLASS>&#4; Not Applicable</GSTCLASS>
               <ISDEEMEDPOSITIVE>{(amount >= 0 ? "No" : "Yes")}</ISDEEMEDPOSITIVE>
               <LEDGERFROMITEM>No</LEDGERFROMITEM>
-              <REMOVEZEROENTRIES>No</REMOVEZEROENTRIES>
+              <REMOVEZEROENTRIES>Yes</REMOVEZEROENTRIES>
               <ISPARTYLEDGER>No</ISPARTYLEDGER>
               <GSTOVERRIDDEN>No</GSTOVERRIDDEN>
+              <ISGSTASSESSABLEVALUEOVERRIDDEN>No</ISGSTASSESSABLEVALUEOVERRIDDEN>
+              <STRDISGSTAPPLICABLE>No</STRDISGSTAPPLICABLE>
+              <STRDGSTISPARTYLEDGER>No</STRDGSTISPARTYLEDGER>
+              <STRDGSTISDUTYLEDGER>No</STRDGSTISDUTYLEDGER>
+              <CONTENTNEGISPOS>No</CONTENTNEGISPOS>
+              <ISLASTDEEMEDPOSITIVE>No</ISLASTDEEMEDPOSITIVE>
+              <ISCAPVATTAXALTERED>No</ISCAPVATTAXALTERED>
+              <ISCAPVATNOTCLAIMED>No</ISCAPVATNOTCLAIMED>
               <AMOUNT>{amount:F3}</AMOUNT>
               <VATEXPAMOUNT>{amount:F3}</VATEXPAMOUNT>
-              <SERVICETATXDETAILS.LIST></SERVICETATXDETAILS.LIST>
-              <BANKALLOCATION.LIST></BANKALLOCATION.LIST>
+              <SERVICETAXDETAILS.LIST></SERVICETAXDETAILS.LIST>
+              <BANKALLOCATIONS.LIST></BANKALLOCATIONS.LIST>
               <BILLALLOCATIONS.LIST></BILLALLOCATIONS.LIST>
               <INTERESTCOLLECTION.LIST></INTERESTCOLLECTION.LIST>
               <OLDAUDITENTRIES.LIST></OLDAUDITENTRIES.LIST>
               <ACCOUNTAUDITENTRIES.LIST></ACCOUNTAUDITENTRIES.LIST>
               <AUDITENTRIES.LIST></AUDITENTRIES.LIST>
-              <INPUTCRALOCS.LIST></INPUTCRALOCS.LIST>
+              <INPUTCRALLOCS.LIST></INPUTCRALLOCS.LIST>
               <DUTYHEADDETAILS.LIST></DUTYHEADDETAILS.LIST>
               <RATEDETAILS.LIST></RATEDETAILS.LIST>
               <REFVOUCHERDETAILS.LIST></REFVOUCHERDETAILS.LIST>
@@ -491,4 +603,43 @@ public class TallyService
     }
 
     private static string Escape(string val) => System.Security.SecurityElement.Escape(val) ?? val;
+
+    // Tally's own day-count format (epoch 1899-12-30, same as Excel's serial
+    // dates) — ported from SaleOrd.SyncAgent's TallyService, which already
+    // proved this against a real ORDERDUEDATE export.
+    private static int TallyJd(DateTime date) =>
+        (int)(date.Date - new DateTime(1899, 12, 30)).TotalDays;
+
+    // Known exceptions to the plain <UDF:key>value</UDF:key> shape below —
+    // confirmed from a real voucher EXPORTed from this client's own Tally,
+    // where this particular field showed up wrapped in a .LIST with an
+    // unusual compound DESC (two backtick-wrapped names chained together:
+    // the field's parent "type" grouping, then its own name) rather than
+    // the single-name DESC every other named UDF field in that same export
+    // used. The plain flat tag (no .LIST/DESC at all) this method used to
+    // emit for every Udf entry doesn't match how Tally itself exports
+    // EITHER style of named field, so it likely wasn't resolving correctly
+    // on import — this is the one field we have confirmed real evidence
+    // for; add more JSON-key -> (TallyTag, Desc) entries here as other
+    // fields get the same live-Tally confirmation, same way this one did.
+    private static readonly Dictionary<string, (string Tag, string Desc)> NamedUdfOverrides = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["vchAgentNameStoUDf"] = ("VCHAGENTNAMESTOUDF", "`ND_UDFLeveType``VCHAgentNameStoUDf`"),
+    };
+
+    private static string BuildUdfXml(string jsonKey, string value)
+    {
+        if (NamedUdfOverrides.TryGetValue(jsonKey, out var named))
+            return $@"
+            <UDF:{named.Tag}.LIST DESC=""{named.Desc}"" ISLIST=""YES"" TYPE=""String"">
+              <UDF:{named.Tag} DESC=""{named.Desc}"">{Escape(value)}</UDF:{named.Tag}>
+            </UDF:{named.Tag}.LIST>";
+
+        // Unconfirmed fields keep the old plain-tag shape, unchanged — safer
+        // than guessing a .LIST/DESC shape for fields we have no real
+        // export evidence for, which risks breaking whatever currently
+        // works for them.
+        return $@"
+            <UDF:{jsonKey}>{Escape(value)}</UDF:{jsonKey}>";
+    }
 }

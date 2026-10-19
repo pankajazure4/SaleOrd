@@ -162,6 +162,7 @@ a { color: var(--primary); }
 .badge-pending { background: var(--warning); color: #fff; }
 .badge-synced  { background: var(--success); color: #fff; }
 .badge-invoiced { background: #3730a3; color: #fff; }
+.badge-preclosed { background: #6b7280; color: #fff; }
 .badge-error   { background: var(--danger); color: #fff; }
 
 /* ── Order cards (list) ────────────────────────────── */

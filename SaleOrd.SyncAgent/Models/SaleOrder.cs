@@ -38,6 +38,12 @@ public class SaleOrder
     public string? TallyInvoiceNo { get; set; }
     public DateTime? TallyInvoiceDate { get; set; }
 
+    // Mirrors Models/Domain/SaleOrder.cs — see RunPreCloseCheckAsync.
+    public decimal PreCloseQty { get; set; }
+    public DateTime? PreCloseDate { get; set; }
+    public string? PreCloseReason { get; set; }
+    public bool IsFullyPreClosed { get; set; }
+
     public Company? Company { get; set; }
     public Ledger? Ledger { get; set; }
     public List<SaleOrderItem> Items { get; set; } = new();

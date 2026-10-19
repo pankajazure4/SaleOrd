@@ -21,7 +21,7 @@
     <div class="col-4 col-md-3">
         <select id="statusFilter" class="form-select form-select-sm">
             <option value="">All Status</option>
-            @foreach (var s in new[] { "Cancelled", "Pending", "Synced", "Invoiced", "Error" })
+            @foreach (var s in new[] { "Cancelled", "Pending", "Synced", "Invoiced", "Pre-Closed", "Error" })
             {
                 <option value="@s">@s</option>
             }
@@ -35,11 +35,12 @@
     {
         string statusClass = o.StatusLabel switch
         {
-            "Pending"  => "badge-pending",
-            "Synced"   => "badge-synced",
-            "Invoiced" => "badge-invoiced",
-            "Error"    => "badge-error",
-            _          => "badge-cancelled"
+            "Pending"    => "badge-pending",
+            "Synced"     => "badge-synced",
+            "Invoiced"   => "badge-invoiced",
+            "Pre-Closed" => "badge-preclosed",
+            "Error"      => "badge-error",
+            _            => "badge-cancelled"
         };
         <a href="/SaleOrder/Details/@o.SaleOrderId" class="text-decoration-none">
             <div class="order-card card px-3 py-2">
@@ -146,7 +147,7 @@ function renderOrders(orders) {
     $('#searchStatus').text(count === 50 ? '50+ results' : count + ' result' + (count > 1 ? 's' : ''));
 
     var html = '';
-    var statusClasses = { Cancelled: 'badge-cancelled', Pending: 'badge-pending', Synced: 'badge-synced', Invoiced: 'badge-invoiced', Error: 'badge-error' };
+    var statusClasses = { Cancelled: 'badge-cancelled', Pending: 'badge-pending', Synced: 'badge-synced', Invoiced: 'badge-invoiced', 'Pre-Closed': 'badge-preclosed', Error: 'badge-error' };
     orders.forEach(function(o) {
         var sc = statusClasses[o.status] || 'badge-cancelled';
         var errorHtml = (o.status === 'Error' && o.syncError)

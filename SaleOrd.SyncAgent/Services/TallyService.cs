@@ -557,6 +557,104 @@ public class TallyService
         return (results, true);
     }
 
+    public class OrderPreCloseRecord
+    {
+        public string OrderNo { get; set; } = "";
+        public decimal ActualQty { get; set; }
+        public decimal PreCloseQty { get; set; }
+        public DateTime? PreCloseDate { get; set; }
+        public string? ClosureReason { get; set; }
+    }
+
+    // Reads our OWN pushed Sales Order vouchers back from Tally to detect
+    // Tally's "Pre-Close" feature (Item Allocations > Reason for Pre-Close)
+    // on their remaining quantity. ORDERPRECLOSUREQTY/DATE/ORDERCLOSUREREASON
+    // live inside AllInventoryEntries.BatchAllocations on the SO's OWN
+    // voucher, set independently of whatever happens to any Invoice raised
+    // against it — confirmed against a reference project (SyncMast.Agent /
+    // SyncMast.Setup's 0026_order_preclosure_fields.sql migration) that
+    // already reads this same pair of fields for a different client.
+    //
+    // This is exactly the reported gap: our Invoice-match check
+    // (GetRecentSalesInvoicesAsync) correctly stops seeing a live invoice
+    // once the client cancels it in Tally, but nothing ever looked at the
+    // SO voucher itself again afterward — so an order whose remaining qty
+    // then gets pre-closed in Tally just sits as plain "Synced" forever,
+    // even though nothing further will ever be delivered/invoiced against
+    // it. ORDERNO here is our own order.OrderNo, written into every item's
+    // BATCHALLOCATIONS.LIST at push time (see PushSaleOrderAsync) — matching
+    // on it needs no REMOTEID/GUID lookup.
+    //
+    // One bulk pull per company per cycle, bounded by fromDate — same
+    // pattern as GetVoucherInventoryAsync/GetRecentSalesInvoicesAsync, for
+    // the same reason (an unbounded full-history scan on every cycle has
+    // crashed this client's Tally before).
+    public async Task<List<OrderPreCloseRecord>> GetOrderPreCloseDataAsync(
+        string tallyUrl, string companyName, string voucherTypeName, DateTime fromDate)
+    {
+        var xml = $@"<ENVELOPE>
+  <HEADER><VERSION>1</VERSION><TALLYREQUEST>EXPORT</TALLYREQUEST><TYPE>COLLECTION</TYPE><ID>OrderPreClose</ID></HEADER>
+  <BODY><DESC>
+    <STATICVARIABLES>
+      <SVCURRENTCOMPANY>{Escape(companyName)}</SVCURRENTCOMPANY>
+      <SVFROMDATE TYPE=""Date"">{fromDate:yyyyMMdd}</SVFROMDATE>
+      <SVTODATE TYPE=""Date"">{DateTime.Today:yyyyMMdd}</SVTODATE>
+      <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+    </STATICVARIABLES>
+    <TDL><TDLMESSAGE>
+      <COLLECTION NAME=""OrderPreClose"" ISINITIALIZE=""Yes"">
+        <TYPE>Voucher</TYPE>
+        <FILTER>IsThisOrderType</FILTER>
+        <FETCH>VoucherNumber,Date,
+               AllInventoryEntries.List:ActualQty,
+               AllInventoryEntries.List:BatchAllocations.List:OrderNo,
+               AllInventoryEntries.List:BatchAllocations.List:OrderPreClosureQty,
+               AllInventoryEntries.List:BatchAllocations.List:OrderPreClosureDate,
+               AllInventoryEntries.List:BatchAllocations.List:OrderClosureReason</FETCH>
+      </COLLECTION>
+      <SYSTEM TYPE=""Formulae"" NAME=""IsThisOrderType"">$$IsEqual:$VoucherTypeName:""{Escape(voucherTypeName)}""</SYSTEM>
+    </TDLMESSAGE></TDL>
+  </DESC></BODY>
+</ENVELOPE>";
+
+        var doc = await PostXmlAsync(tallyUrl, xml);
+        if (doc == null) return new();
+
+        var results = new List<OrderPreCloseRecord>();
+        foreach (var vch in doc.Descendants("VOUCHER"))
+        {
+            foreach (var entry in vch.Descendants("ALLINVENTORYENTRIES.LIST"))
+            {
+                var actualQty = ParseQty(entry.Element("ACTUALQTY")?.Value);
+                foreach (var batch in entry.Descendants("BATCHALLOCATIONS.LIST"))
+                {
+                    var orderNo = batch.Element("ORDERNO")?.Value?.Trim();
+                    if (string.IsNullOrWhiteSpace(orderNo) ||
+                        string.Equals(orderNo, "Not Applicable", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    var preCloseQty = ParseQty(batch.Element("ORDERPRECLOSUREQTY")?.Value);
+                    if (preCloseQty <= 0) continue; // nothing pre-closed on this line
+
+                    var dateVal = batch.Element("ORDERPRECLOSUREDATE")?.Value?.Trim();
+                    DateTime? preCloseDate = (dateVal?.Length == 8 &&
+                        DateTime.TryParseExact(dateVal, "yyyyMMdd", null,
+                            System.Globalization.DateTimeStyles.None, out var d)) ? d : null;
+
+                    results.Add(new OrderPreCloseRecord
+                    {
+                        OrderNo = orderNo,
+                        ActualQty = actualQty,
+                        PreCloseQty = preCloseQty,
+                        PreCloseDate = preCloseDate,
+                        ClosureReason = batch.Element("ORDERCLOSUREREASON")?.Value?.Trim()
+                    });
+                }
+            }
+        }
+        return results;
+    }
+
     public async Task<(bool Success, string Message)> PushSaleOrderAsync(
         string tallyUrl, SaleOrder order, string companyName,
         string salesLedger  = "Sales",
@@ -566,7 +664,8 @@ public class TallyService
         string roundOffLedger = "Round Off",
         bool   isAlter      = false,
         string voucherType  = "Sales Order",
-        bool   isCancel     = false)
+        bool   isCancel     = false,
+        string? soLastRateUdfField = null)
     {
         // ACTION="Cancel" is Tally's XML-import equivalent of Alt+X in the
         // UI — it re-sends the same voucher (located via REMOTEID, like
@@ -587,7 +686,20 @@ public class TallyService
         foreach (var item in order.Items)
         {
             var rateStr = $"{item.Rate:F2}/{item.UOM}";
-            var qtyStr  = $" {item.Qty:F3} {item.UOM}";
+            // Quantity, unlike Rate, is NOT fixed-decimal in Tally's own
+            // real exports — a whole-number qty shows as plain "12", never
+            // "12.000" (confirmed against real manually-entered vouchers).
+            // Forcing :F3 here always padded trailing zeros, which — per a
+            // client e-invoice rejection trail ("Quantity must match the
+            // regular expression...") on orders whose items later became
+            // invoices referencing this SO — is the one concrete formatting
+            // difference from Tally's own convention found so far. "0.###"
+            // trims to at most 3 decimals without padding, matching what
+            // Tally itself writes. Unconfirmed as THE fix (not live-tested
+            // yet — e-invoice JSON generation happens well downstream of
+            // this XML, inside Tally, on a voucher we don't even create
+            // directly), but it's a real, safe difference worth closing.
+            var qtyStr  = $" {item.Qty.ToString("0.###")} {item.UOM}";
 
             // ORDERNO/ORDERDUEDATE live inside BATCHALLOCATIONS.LIST in
             // Tally's schema, but they're order-tracking fields a Sales
@@ -616,6 +728,15 @@ public class TallyService
             // and the whole point (Tally's XML parser decoding "&#4;" back
             // into the raw 0x04 byte) would be lost. (Mirrored from the web
             // app's TallyService.)
+            // Client-specific — pushes this party+item's own last-known sale
+            // rate (already synced from Tally's own Sales vouchers, see
+            // VoucherInventorySyncService) back into Tally on the Sales
+            // Order itself, into a custom field this client's Tally already
+            // has defined. Empty/omitted whenever soLastRateUdfField isn't
+            // configured (most installs) or this item has no known last
+            // rate yet (first-ever order for this party+item combo).
+            var soLastRateXml = BuildNamedUdfXml(soLastRateUdfField, "Number", item.LastSaleRate?.ToString("0.##"));
+
             var jd = TallyJd(dueDate);
             var p  = dueDate.ToString("d-MMM-yy");
             var godownXml = string.IsNullOrWhiteSpace(item.GodownName)
@@ -673,7 +794,7 @@ public class TallyService
               <TAXOBJECTALLOCATIONS.LIST></TAXOBJECTALLOCATIONS.LIST>
               <REFVOUCHERDETAILS.LIST></REFVOUCHERDETAILS.LIST>
               <EXCISEALLOCATIONS.LIST></EXCISEALLOCATIONS.LIST>
-              <EXPENSEALLOCATIONS.LIST></EXPENSEALLOCATIONS.LIST>
+              <EXPENSEALLOCATIONS.LIST></EXPENSEALLOCATIONS.LIST>{soLastRateXml}
             </ALLINVENTORYENTRIES.LIST>");
         }
 
@@ -1040,24 +1161,12 @@ public class TallyService
         var hasGstin = !string.IsNullOrWhiteSpace(ledger.GSTNo);
         var hasState = !string.IsNullOrWhiteSpace(ledger.State);
 
-        var udfFieldName = fssaiUdfField?.Trim().Replace("UDF:", "", StringComparison.OrdinalIgnoreCase).Trim();
-        var udfXml = string.IsNullOrWhiteSpace(udfFieldName) || string.IsNullOrWhiteSpace(ledger.FSSAINo)
-            ? ""
-            : $@"
-            <UDF:{udfFieldName}.LIST DESC="""" ISLIST=""YES"" TYPE=""String"">
-              <UDF:{udfFieldName} DESC="""">{Escape(ledger.FSSAINo)}</UDF:{udfFieldName}>
-            </UDF:{udfFieldName}.LIST>";
+        var udfXml = BuildNamedUdfXml(fssaiUdfField, "String", ledger.FSSAINo);
 
         // Same mechanism, independent field — a ledger can carry both a
         // FSSAI UDF and a Zone UDF at once, each optional/independently
         // configured in Settings > Order Defaults.
-        var zoneUdfFieldName = zoneUdfField?.Trim().Replace("UDF:", "", StringComparison.OrdinalIgnoreCase).Trim();
-        var zoneUdfXml = string.IsNullOrWhiteSpace(zoneUdfFieldName) || string.IsNullOrWhiteSpace(ledger.ZoneName)
-            ? ""
-            : $@"
-            <UDF:{zoneUdfFieldName}.LIST DESC="""" ISLIST=""YES"" TYPE=""String"">
-              <UDF:{zoneUdfFieldName} DESC="""">{Escape(ledger.ZoneName)}</UDF:{zoneUdfFieldName}>
-            </UDF:{zoneUdfFieldName}.LIST>";
+        var zoneUdfXml = BuildNamedUdfXml(zoneUdfField, "String", ledger.ZoneName);
 
         var addressLines = (ledger.Address ?? "")
             .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
@@ -1168,6 +1277,34 @@ public class TallyService
     }
 
     private static string Escape(string val) => System.Security.SecurityElement.Escape(val) ?? val;
+
+    // Client-specific custom UDF field — this whole mechanism (Settings >
+    // Order Defaults' UDF field name boxes) exists because these fields are
+    // per-install: a TDL-defined field name at one client's Tally may not
+    // exist at all at another's, so every call site treats a blank
+    // configured name (or a blank value to push) as "skip this UDF
+    // entirely", never a guess.
+    //
+    // The exact shape here (tag name upper-cased, DESC carrying the
+    // ORIGINAL mixed-case name wrapped in backticks) is copied from a real
+    // ledger master EXPORTed from this client's own Tally — confirmed that
+    // is genuinely how Tally represents a TDL-registered ("named") UDF
+    // field, as opposed to one of Tally's own auto-numbered _UDF_NNNNNN
+    // fields (added via "Add UDF value" with no TDL), which export with
+    // DESC="" instead. Get this DESC wrong and Tally may not resolve the
+    // field back to the right internal slot on import.
+    private static string BuildNamedUdfXml(string? fieldName, string tallyType, string? value)
+    {
+        var tag = fieldName?.Trim().Replace("UDF:", "", StringComparison.OrdinalIgnoreCase).Trim();
+        if (string.IsNullOrWhiteSpace(tag) || string.IsNullOrWhiteSpace(value)) return "";
+
+        var tagUpper = tag.ToUpperInvariant();
+        var desc = $"`{tag}`";
+        return $@"
+            <UDF:{tagUpper}.LIST DESC=""{desc}"" ISLIST=""YES"" TYPE=""{tallyType}"">
+              <UDF:{tagUpper} DESC=""{desc}"">{Escape(value)}</UDF:{tagUpper}>
+            </UDF:{tagUpper}.LIST>";
+    }
 
     private static long ParseLong(string? val)
     {

@@ -66,6 +66,8 @@ public class AppDbContext : IdentityDbContext<AppUser>
             .Property(o => o.RoundOff).HasPrecision(18, 2);
         builder.Entity<SaleOrder>()
             .Property(o => o.GrandTotal).HasPrecision(18, 2);
+        builder.Entity<SaleOrder>()
+            .Property(o => o.PreCloseQty).HasPrecision(18, 3);
 
         builder.Entity<SaleOrderItem>()
             .Property(i => i.Qty).HasPrecision(18, 3);

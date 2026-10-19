@@ -79,6 +79,7 @@ public class SettingsController : Controller
         ViewBag.DefaultVoucherType = allSettings.FirstOrDefault(s => s.Key == "DefaultVoucherType")?.Value ?? "Sales Order";
         ViewBag.TallyFssaiUdfField = allSettings.FirstOrDefault(s => s.Key == "TallyFssaiUdfField")?.Value ?? "";
         ViewBag.TallyZoneUdfField  = allSettings.FirstOrDefault(s => s.Key == "TallyZoneUdfField")?.Value ?? "";
+        ViewBag.TallySOLastRateUdfField = allSettings.FirstOrDefault(s => s.Key == "TallySOLastRateUdfField")?.Value ?? "";
 
         // License status
         var licenseKey = await _license.GetLicenseKeyAsync();
@@ -228,7 +229,7 @@ public class SettingsController : Controller
     }
 
     [HttpPost, ValidateAntiForgeryToken]
-    public async Task<IActionResult> SaveOrderDefaults(string defaultVoucherType, string? tallyFssaiUdfField, string? tallyZoneUdfField)
+    public async Task<IActionResult> SaveOrderDefaults(string defaultVoucherType, string? tallyFssaiUdfField, string? tallyZoneUdfField, string? tallySOLastRateUdfField)
     {
         // DefaultGodownName/DefaultBatchName intentionally no longer read
         // here — see the comment above ViewBag.DefaultVoucherType in Index().
@@ -237,6 +238,7 @@ public class SettingsController : Controller
             ["DefaultVoucherType"] = string.IsNullOrWhiteSpace(defaultVoucherType) ? "Sales Order" : defaultVoucherType.Trim(),
             ["TallyFssaiUdfField"] = tallyFssaiUdfField?.Trim() ?? "",
             ["TallyZoneUdfField"]  = tallyZoneUdfField?.Trim() ?? "",
+            ["TallySOLastRateUdfField"] = tallySOLastRateUdfField?.Trim() ?? "",
         };
         foreach (var (key, val) in keys)
         {

@@ -94,6 +94,50 @@ public class SqlDataService
             new { CompanyId = companyId, SyncType = syncType, IsSuccess = success, Message = message, SyncedAt = DateTime.Now });
     }
 
+    // Backs the SO push's UDFWTMSOVchLastSalRt field (client-specific — see
+    // TallyService.PushSaleOrderAsync) — this party's most recent actual
+    // sale rate per item, from the same VoucherInventoryEntries data the
+    // "last sale rate" auto-fill on Create Sale Order already reads (see
+    // the web app's SaleOrderController). A ROW_NUMBER partition rather
+    // than N separate MAX-per-item queries — one round trip regardless of
+    // how many items are on the order.
+    public async Task<Dictionary<int, decimal>> GetLastSaleRatesAsync(string connString, int companyId, int ledgerId, IEnumerable<int> stockItemIds)
+    {
+        var ids = stockItemIds.Distinct().ToList();
+        if (ids.Count == 0) return new Dictionary<int, decimal>();
+
+        using var conn = new SqlConnection(connString);
+        await conn.OpenAsync();
+        var rows = await conn.QueryAsync<(int StockItemId, decimal Rate)>(@"
+            SELECT StockItemId, Rate FROM (
+                SELECT StockItemId, Rate,
+                       ROW_NUMBER() OVER (PARTITION BY StockItemId ORDER BY VoucherDate DESC) AS rn
+                FROM VoucherInventoryEntries
+                WHERE CompanyId = @CompanyId AND LedgerId = @LedgerId AND StockItemId IN @Ids
+            ) t WHERE rn = 1",
+            new { CompanyId = companyId, LedgerId = ledgerId, Ids = ids });
+
+        return rows.ToDictionary(r => r.StockItemId, r => r.Rate);
+    }
+
+    // Backs the Rate-sync "due" check — RunVoucherInventorySyncAsync now
+    // polls frequently (every few minutes) instead of relying on one
+    // long-period Timer firing a single time per configured interval, which
+    // meant a single bad-timing moment (Tally briefly closed/unreachable
+    // right when a 24h timer fired) cost a WHOLE day with no retry — exactly
+    // what a stretch of missing LastSyncedAt dates on the client's DB showed.
+    // Reading real history from SyncLogs (not an in-memory timestamp) also
+    // means this survives Agent restarts correctly instead of re-triggering
+    // (or wrongly waiting a full interval) every time the process restarts.
+    public async Task<DateTime?> GetLastSuccessfulSyncAsync(string connString, int companyId, string syncType)
+    {
+        using var conn = new SqlConnection(connString);
+        await conn.OpenAsync();
+        return await conn.QuerySingleOrDefaultAsync<DateTime?>(
+            "SELECT MAX(SyncedAt) FROM SyncLogs WHERE CompanyId = @CompanyId AND SyncType = @SyncType AND IsSuccess = 1",
+            new { CompanyId = companyId, SyncType = syncType });
+    }
+
     // ── Manually-created party push (web app Party Master approval) ────────
     //
     // The web app's Admin > Pending Parties screen only ever flips
@@ -679,5 +723,42 @@ public class SqlDataService
         await conn.ExecuteAsync(
             "UPDATE SaleOrders SET IsInvoiced=1, TallyInvoiceNo=@InvNo, TallyInvoiceDate=@InvDate WHERE SaleOrderId=@Id",
             new { InvNo = invoiceNo, InvDate = invoiceDate, Id = saleOrderId });
+    }
+
+    // Orders to check for Tally-side "Pre-Close" on remaining SO quantity
+    // (see SyncOrchestrator.RunPreCloseCheckAsync) — same Synced population
+    // as GetUninvoicedSyncedOrdersAsync, but NOT filtered on IsInvoiced: a
+    // partially-invoiced order can still have its remaining qty pre-closed
+    // in Tally. Excludes orders already known fully pre-closed — nothing
+    // further to ever detect there, that order is done either way. Needs
+    // Items (ordered Qty per line) to compare against Tally's own
+    // OrderPreClosureQty and decide "fully" vs "partially" pre-closed.
+    public async Task<List<SaleOrder>> GetOrdersForPreCloseCheckAsync(string connString, int companyId)
+    {
+        using var conn = new SqlConnection(connString);
+        await conn.OpenAsync();
+
+        var orders = (await conn.QueryAsync<SaleOrder>(
+            "SELECT * FROM SaleOrders WHERE CompanyId = @CompanyId AND Status = 2 AND IsFullyPreClosed = 0",
+            new { CompanyId = companyId })).ToList();
+        if (orders.Count == 0) return orders;
+
+        var orderIds = orders.Select(o => o.SaleOrderId).ToList();
+        var items = (await conn.QueryAsync<SaleOrderItem>(
+            "SELECT * FROM SaleOrderItems WHERE SaleOrderId IN @Ids", new { Ids = orderIds })).ToList();
+        foreach (var o in orders)
+            o.Items = items.Where(i => i.SaleOrderId == o.SaleOrderId).ToList();
+        return orders;
+    }
+
+    public async Task UpdatePreCloseStatusAsync(string connString, int saleOrderId,
+        decimal preCloseQty, DateTime? preCloseDate, string? preCloseReason, bool isFullyPreClosed)
+    {
+        using var conn = new SqlConnection(connString);
+        await conn.OpenAsync();
+        await conn.ExecuteAsync(@"
+            UPDATE SaleOrders SET PreCloseQty=@Qty, PreCloseDate=@Date, PreCloseReason=@Reason, IsFullyPreClosed=@Full
+            WHERE SaleOrderId=@Id",
+            new { Qty = preCloseQty, Date = preCloseDate, Reason = preCloseReason, Full = isFullyPreClosed, Id = saleOrderId });
     }
 }

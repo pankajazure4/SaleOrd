@@ -40,6 +40,7 @@ public class OrderPushJob : BackgroundService
             {
                 await PushPendingOrdersAsync();
                 await CheckInvoiceStatusAsync();
+                await CheckPreCloseStatusAsync();
             }
             finally
             {
@@ -66,6 +67,7 @@ public class OrderPushJob : BackgroundService
         var salesLedger   = Setting("SalesLedger",         "Sales");
         var roundOffLedger= Setting("TaxLedgerRoundOff",   "Round Off");
         var voucherType   = Setting("DefaultVoucherType",  "Sales Order");
+        var soLastRateUdfField = Setting("TallySOLastRateUdfField", "");
 
         var allPendingOrders = await db.SaleOrders
             .Include(o => o.Items)
@@ -105,12 +107,30 @@ public class OrderPushJob : BackgroundService
             var order = pendingOrders[i];
             var companyName = order.Company?.TallyCompanyName ?? string.Empty;
             var isAlter     = !string.IsNullOrEmpty(order.TallyVoucherNo);
+
+            // Mirrors the Agent's GetLastSaleRatesAsync — see
+            // TallyService.PushSaleOrderAsync's soLastRateUdfField for what
+            // this is for. Only queried when the client actually has this
+            // client-specific UDF configured.
+            if (!string.IsNullOrWhiteSpace(soLastRateUdfField) && order.Items.Count > 0)
+            {
+                var itemIds = order.Items.Select(it => it.StockItemId).ToList();
+                var lastRates = await db.VoucherInventoryEntries
+                    .Where(v => v.CompanyId == order.CompanyId && v.LedgerId == order.LedgerId && v.StockItemId != null && itemIds.Contains(v.StockItemId.Value))
+                    .GroupBy(v => v.StockItemId!.Value)
+                    .Select(g => new { StockItemId = g.Key, Rate = g.OrderByDescending(v => v.VoucherDate).Select(v => v.Rate).First() })
+                    .ToDictionaryAsync(x => x.StockItemId, x => x.Rate);
+                foreach (var it in order.Items)
+                    if (lastRates.TryGetValue(it.StockItemId, out var r)) it.LastSaleRate = r;
+            }
+
             _logger.LogInformation("Pushing order {OrderNo} to Tally ({Action})", order.OrderNo, isAlter ? "Alter" : "Create");
 
             var (success, message) = await tallyService.PushSaleOrderAsync(
                 tallyUrl, order, companyName,
                 salesLedger, igstLedger, cgstLedger, sgstLedger,
-                roundOffLedger, isAlter, voucherType);
+                roundOffLedger, isAlter, voucherType, isCancel: false,
+                soLastRateUdfField: soLastRateUdfField);
 
             order.Status = success ? OrderStatus.Synced : OrderStatus.Error;
             order.SyncedAt = DateTime.Now;
@@ -267,6 +287,117 @@ public class OrderPushJob : BackgroundService
                 var sampleRefs = string.Join(", ", allOrderRefs.Take(10).Select(r => $"'{r}'"));
                 _logger.LogInformation("{Count} distinct order-ref(s) found across {VoucherCount} fetched voucher(s) — e.g. {Sample}{More}",
                     allOrderRefs.Count, invoices.Count, sampleRefs, allOrderRefs.Count > 10 ? $" (+{allOrderRefs.Count - 10} more)" : "");
+            }
+
+            if (g < groups.Count - 1)
+                await Task.Delay(800);
+        }
+
+        if (changed) await db.SaveChangesAsync();
+    }
+
+    // Mirrors SaleOrd.SyncAgent's SyncOrchestrator.RunPreCloseCheckAsync —
+    // see TallyService.GetOrderPreCloseDataAsync for the full reasoning.
+    // Detects Tally's "Pre-Close" on a pushed Sales Order's remaining
+    // quantity (set independently of whatever happens to any Invoice raised
+    // against it) so a Synced order that's actually dead stops reading as
+    // plain "Synced" forever. Dormant here like the rest of this job
+    // whenever TallySync:Mode=Agent — kept in step per the standing rule.
+    //
+    // Due-checked per company against SyncLogs (SyncType="PreCloseCheck"),
+    // same pattern/interval (1 hour) as the Agent's mirror, since this job's
+    // own loop interval (a few minutes, OrderPushIntervalMinutes) is far too
+    // frequent to hit Tally with a bulk voucher-type scan every time.
+    private async Task CheckPreCloseStatusAsync()
+    {
+        using var scope = _services.CreateScope();
+        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+        var tallyService = scope.ServiceProvider.GetRequiredService<TallyService>();
+
+        var settings = await db.AppSettings.ToListAsync();
+        var voucherType = settings.FirstOrDefault(s => s.Key == "DefaultVoucherType")?.Value ?? "Sales Order";
+
+        var orders = await db.SaleOrders
+            .Include(o => o.Company)
+            .Include(o => o.Items)
+            .Where(o => o.Status == OrderStatus.Synced && !o.IsFullyPreClosed && o.Company != null && o.Company.IsActive)
+            .OrderBy(o => o.SaleOrderId)
+            .ToListAsync();
+
+        if (!orders.Any()) return;
+
+        const int dueMinutes = 60;
+        bool changed = false;
+        var groups = orders.Where(o => o.Company != null).GroupBy(o => o.Company!).ToList();
+        for (int g = 0; g < groups.Count; g++)
+        {
+            var company = groups[g].Key;
+
+            var lastSuccess = await db.SyncLogs
+                .Where(s => s.CompanyId == company.CompanyId && s.SyncType == "PreCloseCheck" && s.IsSuccess)
+                .OrderByDescending(s => s.SyncedAt)
+                .Select(s => s.SyncedAt)
+                .FirstOrDefaultAsync();
+            var due = lastSuccess == default || (DateTime.Now - lastSuccess).TotalMinutes >= dueMinutes;
+            if (!due) continue;
+
+            var tallyUrl = $"http://{company.TallyIp}:{company.TallyPort}";
+            var (reachable, openInTally) = await tallyService.CheckStatusAsync(tallyUrl);
+            if (!reachable || !openInTally.Any(open =>
+                    string.Equals(open.Trim(), company.TallyCompanyName.Trim(), StringComparison.OrdinalIgnoreCase)))
+            {
+                _logger.LogInformation("[{Company}] Skipping pre-close check — not currently open in Tally.", company.TallyCompanyName);
+                continue;
+            }
+
+            try
+            {
+                var companyOrders = groups[g].ToList();
+                var fromDate = companyOrders.Min(o => o.OrderDate);
+                var records = await tallyService.GetOrderPreCloseDataAsync(tallyUrl, company.TallyCompanyName, voucherType, fromDate);
+
+                int updated = 0;
+                foreach (var order in companyOrders)
+                {
+                    var matches = records.Where(r =>
+                        string.Equals(r.OrderNo, order.OrderNo, StringComparison.OrdinalIgnoreCase)).ToList();
+                    if (matches.Count == 0) continue;
+
+                    var preCloseQty = matches.Sum(m => m.PreCloseQty);
+                    var orderedQty  = order.Items.Sum(it => it.Qty);
+                    order.PreCloseQty = preCloseQty;
+                    order.PreCloseDate = matches.Where(m => m.PreCloseDate.HasValue)
+                        .Select(m => m.PreCloseDate!.Value).DefaultIfEmpty().Max() is var d && d != default ? d : null;
+                    order.PreCloseReason = matches.Select(m => m.ClosureReason).FirstOrDefault(r => !string.IsNullOrWhiteSpace(r));
+                    order.IsFullyPreClosed = orderedQty > 0 && preCloseQty >= orderedQty;
+                    changed = true;
+                    updated++;
+                    _logger.LogInformation("Order {OrderNo}: Tally pre-close qty {PreCloseQty}/{OrderedQty}{Full}",
+                        order.OrderNo, preCloseQty, orderedQty, order.IsFullyPreClosed ? " (fully pre-closed)" : "");
+                }
+
+                db.SyncLogs.Add(new SyncLog
+                {
+                    CompanyId = company.CompanyId,
+                    SyncType = "PreCloseCheck",
+                    IsSuccess = true,
+                    Message = $"{companyOrders.Count} order(s) checked, {updated} updated.",
+                    SyncedAt = DateTime.Now
+                });
+                changed = true;
+            }
+            catch (Exception ex)
+            {
+                db.SyncLogs.Add(new SyncLog
+                {
+                    CompanyId = company.CompanyId,
+                    SyncType = "PreCloseCheck",
+                    IsSuccess = false,
+                    Message = ex.Message,
+                    SyncedAt = DateTime.Now
+                });
+                changed = true;
+                _logger.LogError(ex, "Pre-close check failed for {Company}", company.CompanyName);
             }
 
             if (g < groups.Count - 1)

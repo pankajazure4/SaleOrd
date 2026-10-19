@@ -574,6 +574,9 @@ namespace SaleOrd.Migrations
                         .HasPrecision(18, 2)
                         .HasColumnType("decimal(18,2)");
 
+                    b.Property<bool>("IsFullyPreClosed")
+                        .HasColumnType("bit");
+
                     b.Property<bool>("IsInvoiced")
                         .HasColumnType("bit");
 
@@ -592,6 +595,16 @@ namespace SaleOrd.Migrations
 
                     b.Property<string>("OrderNo")
                         .IsRequired()
+                        .HasColumnType("nvarchar(max)");
+
+                    b.Property<DateTime?>("PreCloseDate")
+                        .HasColumnType("datetime2");
+
+                    b.Property<decimal>("PreCloseQty")
+                        .HasPrecision(18, 3)
+                        .HasColumnType("decimal(18,3)");
+
+                    b.Property<string>("PreCloseReason")
                         .HasColumnType("nvarchar(max)");
 
                     b.Property<decimal>("RoundOff")

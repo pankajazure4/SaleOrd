@@ -61,5 +61,28 @@ public class SaleInvoice
 
     public string? EnteredBy { get; set; }
 
+    // e.g. "90 days" / "30 Days" — pushed into the party ledger entry's own
+    // BILLALLOCATIONS.LIST as BILLCREDITPERIOD (confirmed shape from a real
+    // Tally export: a JD-encoded due date alongside the plain "N Days"
+    // text, not just the days count on its own — see TallyService.BuildVoucherXml).
+    public string? CreditDays { get; set; }
+
+    // The customer's own Local Purchase Order number — pushed into Tally's
+    // INVOICEORDERLIST.LIST ("Order No(s)" on the Party Details screen,
+    // confirmed from a real Tally screenshot) alongside the invoice's own
+    // date as BASICORDERDATE. Null/blank on most invoices (confirmed from
+    // the API's own real sample payload), in which case the whole block is
+    // omitted rather than sent empty.
+    public string? LpoNumber { get; set; }
+
+    // Salesman code — pushed into the same VCHAGENTNAMESTOUDF UDF field
+    // that a client's own udf["vchAgentNameStoUDf"] entry would otherwise
+    // go to (see TallyService.BuildVoucherXml); this dedicated field takes
+    // priority over a same-named Udf dict entry if both are present. Not
+    // yet confirmed against a real Tally export of a pushed-by-us voucher —
+    // same caveat as every other new field here: test one push and check
+    // Tally before trusting it broadly.
+    public string? SrpCode { get; set; }
+
     public List<SaleInvoiceItem> Items { get; set; } = new();
 }

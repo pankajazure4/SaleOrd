@@ -64,7 +64,7 @@ public class DashboardController : Controller
         var recentOrders = await query
             .OrderByDescending(o => o.CreatedAt)
             .Take(10)
-            .Select(o => new { o.SaleOrderId, o.OrderNo, o.LedgerName, o.TotalAmount, o.Status, o.IsInvoiced, o.OrderDate, o.CreatedByName })
+            .Select(o => new { o.SaleOrderId, o.OrderNo, o.LedgerName, o.TotalAmount, o.Status, o.IsInvoiced, o.IsFullyPreClosed, o.OrderDate, o.CreatedByName })
             .ToListAsync();
 
         ViewBag.Stats        = stats;
@@ -166,7 +166,9 @@ public class DashboardController : Controller
                 o.OrderNo,
                 o.LedgerName,
                 o.TotalAmount,
-                status = o.Status == OrderStatus.Synced && o.IsInvoiced ? "Invoiced" : o.Status.ToString(),
+                status = o.Status == OrderStatus.Synced && o.IsInvoiced ? "Invoiced"
+                    : o.Status == OrderStatus.Synced && o.IsFullyPreClosed ? "Pre-Closed"
+                    : o.Status.ToString(),
                 orderDate = o.OrderDate.ToString("dd MMM")
             })
             .ToListAsync();

@@ -27,4 +27,11 @@ public class SaleOrderItem
     public SaleOrder? SaleOrder { get; set; }
     public StockItem? StockItem { get; set; }
     public Godown? Godown { get; set; }
+
+    // Not a real column — mirrors SaleOrd.SyncAgent's SaleOrderItem.LastSaleRate.
+    // Populated at push time (this party+item's most recent VoucherInventoryEntries
+    // rate) so TallyService.PushSaleOrderAsync can push it back into the
+    // client's custom UDFWTMSOVchLastSalRt field.
+    [System.ComponentModel.DataAnnotations.Schema.NotMapped]
+    public decimal? LastSaleRate { get; set; }
 }

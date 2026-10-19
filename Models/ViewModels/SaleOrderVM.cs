@@ -57,12 +57,19 @@ public class SaleOrderListVM
     public decimal TotalAmount { get; set; }
     public OrderStatus Status { get; set; }
     public bool IsInvoiced { get; set; }
+    public bool IsFullyPreClosed { get; set; }
     public string CreatedByName { get; set; } = string.Empty;
     public DateTime CreatedAt { get; set; }
     public string? SyncError { get; set; }
 
     // What the status badge actually shows — a Synced order that's since
     // been invoiced in Tally reads as "Invoiced", not "Synced", everywhere
-    // this label is used (order list, details, dashboard, reports).
-    public string StatusLabel => Status == OrderStatus.Synced && IsInvoiced ? "Invoiced" : Status.ToString();
+    // this label is used (order list, details, dashboard, reports). An
+    // order whose remaining quantity was instead pre-closed in Tally (see
+    // SaleOrd.SyncAgent's RunPreCloseCheckAsync) — never invoiced at all —
+    // reads as "Pre-Closed" so it doesn't just sit as a dead-but-unresolved
+    // "Synced" forever.
+    public string StatusLabel => Status == OrderStatus.Synced && IsInvoiced ? "Invoiced"
+        : Status == OrderStatus.Synced && IsFullyPreClosed ? "Pre-Closed"
+        : Status.ToString();
 }
