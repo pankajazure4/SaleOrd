@@ -7,18 +7,31 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <!-- SaleOrd.SyncAgent and SalesPush.SyncAgent are separate WinForms
-         projects nested in this folder (sibling projects in this dev
-         environment live under a shared parent rather than actually
-         side-by-side) — exclude them from this project's default glob so
-         their System.Windows.Forms code doesn't get compiled into the
-         ASP.NET Core web app. -->
+    <!-- SaleOrd.SyncAgent, SalesPush.SyncAgent, and SaleOrd.Setup are
+         separate WinForms projects nested in this folder (sibling projects
+         in this dev environment live under a shared parent rather than
+         actually side-by-side) — exclude them from this project's default
+         glob so their System.Windows.Forms code doesn't get compiled into
+         the ASP.NET Core web app. -->
     <Compile Remove="SaleOrd.SyncAgent\**\*.cs" />
     <None Remove="SaleOrd.SyncAgent\**" />
     <Content Remove="SaleOrd.SyncAgent\**" />
     <Compile Remove="SalesPush.SyncAgent\**\*.cs" />
     <None Remove="SalesPush.SyncAgent\**" />
     <Content Remove="SalesPush.SyncAgent\**" />
+    <Compile Remove="SaleOrd.Setup\**\*.cs" />
+    <None Remove="SaleOrd.Setup\**" />
+    <Content Remove="SaleOrd.Setup\**" />
+    <!-- installer\ holds publish payloads + the Inno Setup output for this
+         project and SaleOrd.Setup — build artifacts, not source. Without
+         this exclusion they get swept into this project's own Content
+         items by the SDK's default glob, and then leak into SaleOrd.Setup's
+         publish output too via its ProjectReference back to this project
+         (confirmed: an earlier publish ended up embedding a full nested
+         copy of the web app's own publish output inside SaleOrd.Setup's
+         payload). -->
+    <None Remove="installer\**" />
+    <Content Remove="installer\**" />
   </ItemGroup>
 
   <ItemGroup>

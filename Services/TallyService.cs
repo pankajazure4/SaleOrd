@@ -1193,6 +1193,17 @@ public class TallyService
     // Dormant here like the rest of this file whenever TallySync:Mode=Agent
     // — kept in step per the standing rule of mirroring every Tally-sync
     // fix into both the web app and SaleOrd.SyncAgent.
+    //
+    // The request shape (ISMODIFY="No", one <FETCH> per field, plain
+    // dotted paths, EXPLODEVCHTYPE on) is copied verbatim from the Agent's
+    // copy — see its comment for why: ported field-for-field from a
+    // reference project (SyncMast.Agent) whose own migration history shows
+    // this exact recipe is the one confirmed (live test) to reliably
+    // resolve BatchAllocations-nested fields, after 3 earlier attempts
+    // using this file's usual ".List:" colon-path style either silently
+    // failed to resolve a nested field at all or crashed Tally. Since this
+    // client doesn't allow pre-upload testing, the proven recipe is used
+    // as-is rather than our own untested variant.
     public async Task<List<OrderPreCloseRecord>> GetOrderPreCloseDataAsync(
         string tallyUrl, string companyName, string voucherTypeName, DateTime fromDate)
     {
@@ -1204,17 +1215,22 @@ public class TallyService
       <SVFROMDATE TYPE=""Date"">{fromDate:yyyyMMdd}</SVFROMDATE>
       <SVTODATE TYPE=""Date"">{DateTime.Today:yyyyMMdd}</SVTODATE>
       <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+      <EXPLODEVCHTYPE>Yes</EXPLODEVCHTYPE>
     </STATICVARIABLES>
     <TDL><TDLMESSAGE>
-      <COLLECTION NAME=""OrderPreClose"" ISINITIALIZE=""Yes"">
+      <COLLECTION NAME=""OrderPreClose"" ISMODIFY=""No"">
         <TYPE>Voucher</TYPE>
+        <FETCH>GUID</FETCH>
+        <FETCH>VOUCHERNUMBER</FETCH>
+        <FETCH>VOUCHERTYPENAME</FETCH>
+        <FETCH>ALLINVENTORYENTRIES.LIST</FETCH>
+        <FETCH>ALLINVENTORYENTRIES.ACTUALQTY</FETCH>
+        <FETCH>ALLINVENTORYENTRIES.BATCHALLOCATIONS.LIST</FETCH>
+        <FETCH>ALLINVENTORYENTRIES.BATCHALLOCATIONS.ORDERNO</FETCH>
+        <FETCH>ALLINVENTORYENTRIES.BATCHALLOCATIONS.ORDERPRECLOSUREDATE</FETCH>
+        <FETCH>ALLINVENTORYENTRIES.BATCHALLOCATIONS.ORDERPRECLOSUREQTY</FETCH>
+        <FETCH>ALLINVENTORYENTRIES.BATCHALLOCATIONS.ORDERCLOSUREREASON</FETCH>
         <FILTER>IsThisOrderType</FILTER>
-        <FETCH>VoucherNumber,Date,
-               AllInventoryEntries.List:ActualQty,
-               AllInventoryEntries.List:BatchAllocations.List:OrderNo,
-               AllInventoryEntries.List:BatchAllocations.List:OrderPreClosureQty,
-               AllInventoryEntries.List:BatchAllocations.List:OrderPreClosureDate,
-               AllInventoryEntries.List:BatchAllocations.List:OrderClosureReason</FETCH>
       </COLLECTION>
       <SYSTEM TYPE=""Formulae"" NAME=""IsThisOrderType"">$$IsEqual:$VoucherTypeName:""{Escape(voucherTypeName)}""</SYSTEM>
     </TDLMESSAGE></TDL>
@@ -1224,9 +1240,17 @@ public class TallyService
         var doc = await PostXmlAsync(tallyUrl, xml);
         if (doc == null) return new();
 
+        // FILTER re-added — see the Agent's copy of this method for why
+        // (an actual timeout on a real client proved the unfiltered pull
+        // too heavy; filtering by voucher type cuts the data volume at
+        // the source instead of relying on a 30s HttpClient timeout).
         var results = new List<OrderPreCloseRecord>();
         foreach (var vch in doc.Descendants("VOUCHER"))
         {
+            var vchType = vch.Element("VOUCHERTYPENAME")?.Value?.Trim();
+            if (!string.Equals(vchType, voucherTypeName, StringComparison.OrdinalIgnoreCase))
+                continue;
+
             foreach (var entry in vch.Descendants("ALLINVENTORYENTRIES.LIST"))
             {
                 var actualQty = ParseQty(entry.Element("ACTUALQTY")?.Value);

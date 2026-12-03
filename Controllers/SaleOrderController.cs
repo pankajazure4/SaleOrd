@@ -244,10 +244,11 @@ public class SaleOrderController : Controller
             TaxType      = model.TaxType
         };
 
+        var (stockItemsById, taxSlabs) = await LoadItemBuildDataAsync(model.Items, companyId);
+
         foreach (var item in model.Items.Where(i => i.Qty > 0))
         {
-            var stockItem = await _db.StockItems.FindAsync(item.StockItemId);
-            if (stockItem == null) continue;
+            if (!stockItemsById.TryGetValue(item.StockItemId, out var stockItem)) continue;
 
             var amount = item.Qty * item.Rate * (1 - item.Discount / 100);
             var soItem = new SaleOrderItem
@@ -260,7 +261,8 @@ public class SaleOrderController : Controller
                 Discount    = item.Discount,
                 Amount      = Math.Round(amount, 2, MidpointRounding.AwayFromZero)
             };
-            await ApplyItemTaxAsync(soItem, companyId, order.TaxType, order.OrderDate);
+            var rates = GetEffectiveTaxRates(taxSlabs, item.StockItemId, order.OrderDate);
+            ApplyItemTax(soItem, rates, order.TaxType);
             order.Items.Add(soItem);
         }
 
@@ -513,10 +515,11 @@ public class SaleOrderController : Controller
         _db.SaleOrderItems.RemoveRange(order.Items);
         order.Items.Clear();
 
+        var (stockItemsById, taxSlabs) = await LoadItemBuildDataAsync(model.Items, companyId);
+
         foreach (var item in model.Items.Where(i => i.Qty > 0))
         {
-            var stockItem = await _db.StockItems.FindAsync(item.StockItemId);
-            if (stockItem == null) continue;
+            if (!stockItemsById.TryGetValue(item.StockItemId, out var stockItem)) continue;
 
             var amount = item.Qty * item.Rate * (1 - item.Discount / 100);
             var soItem = new SaleOrderItem
@@ -529,7 +532,8 @@ public class SaleOrderController : Controller
                 Discount    = item.Discount,
                 Amount      = Math.Round(amount, 2, MidpointRounding.AwayFromZero)
             };
-            await ApplyItemTaxAsync(soItem, companyId, order.TaxType, order.OrderDate);
+            var rates = GetEffectiveTaxRates(taxSlabs, item.StockItemId, order.OrderDate);
+            ApplyItemTax(soItem, rates, order.TaxType);
             order.Items.Add(soItem);
         }
 
@@ -774,14 +778,54 @@ public class SaleOrderController : Controller
         return slab == null ? (0, 0, 0) : (slab.CGSTRate, slab.SGSTRate, slab.IGSTRate);
     }
 
+    // Batch-loads everything the Create/Edit item-build loop needs in two
+    // queries total instead of two DB round trips PER LINE ITEM (a
+    // StockItems lookup + a StockItemTaxSlabs lookup each) — the previous
+    // per-item FindAsync/GetEffectiveTaxRatesAsync calls were the actual
+    // cause of slow saves on multi-item orders (client-reported: "rate
+    // fetch and save par jyaada slow"), since a 20-line order meant ~40
+    // sequential round trips to SQL Server. StockItemTaxSlabs comes back as
+    // a flat list (not pre-grouped) because GetEffectiveTaxRates below still
+    // needs to pick the latest ApplicableFrom <= orderDate per item, same
+    // as the old per-item query did.
+    private async Task<(Dictionary<int, StockItem> StockItems, List<StockItemTaxSlab> TaxSlabs)>
+        LoadItemBuildDataAsync(List<SaleOrderItemVM> items, int companyId)
+    {
+        var itemIds = items.Where(i => i.Qty > 0).Select(i => i.StockItemId).Distinct().ToList();
+
+        var stockItems = await _db.StockItems
+            .Where(s => itemIds.Contains(s.StockItemId) && s.CompanyId == companyId)
+            .ToDictionaryAsync(s => s.StockItemId);
+
+        var taxSlabs = await _db.StockItemTaxSlabs
+            .Where(t => itemIds.Contains(t.StockItemId) && t.CompanyId == companyId)
+            .ToListAsync();
+
+        return (stockItems, taxSlabs);
+    }
+
+    // In-memory equivalent of GetEffectiveTaxRatesAsync, over the batch
+    // already loaded by LoadItemBuildDataAsync — same "latest slab whose
+    // ApplicableFrom <= asOfDate" rule, just without a DB round trip per
+    // item. GetEffectiveTaxRatesAsync itself is unchanged and still used by
+    // GetItemRate, which only ever resolves one item at a time.
+    private static (decimal CGST, decimal SGST, decimal IGST) GetEffectiveTaxRates(
+        List<StockItemTaxSlab> slabs, int stockItemId, DateTime asOfDate)
+    {
+        var slab = slabs
+            .Where(t => t.StockItemId == stockItemId && t.ApplicableFrom <= asOfDate)
+            .OrderByDescending(t => t.ApplicableFrom)
+            .FirstOrDefault();
+
+        return slab == null ? (0, 0, 0) : (slab.CGSTRate, slab.SGSTRate, slab.IGSTRate);
+    }
+
     // Resolves and stamps one line's tax snapshot — which duty heads apply
     // depends on TaxType (IGST for interstate, CGST+SGST for intrastate;
     // still an admin-picked setting, not auto-derived from party/company
     // state), but the % itself always comes from the item's own master data.
-    private async Task ApplyItemTaxAsync(SaleOrderItem item, int companyId, string taxType, DateTime orderDate)
+    private static void ApplyItemTax(SaleOrderItem item, (decimal CGST, decimal SGST, decimal IGST) rates, string taxType)
     {
-        var (cgst, sgst, igst) = await GetEffectiveTaxRatesAsync(companyId, item.StockItemId, orderDate);
-
         item.CGSTRate = 0; item.SGSTRate = 0; item.IGSTRate = 0;
         item.CGSTAmount = 0; item.SGSTAmount = 0; item.IGSTAmount = 0;
 
@@ -792,15 +836,15 @@ public class SaleOrderController : Controller
         // Calculation" on Tally's own GST Tax Analysis report.
         if (taxType == "IGST")
         {
-            item.IGSTRate = igst;
-            item.IGSTAmount = Math.Round(item.Amount * igst / 100, 2, MidpointRounding.AwayFromZero);
+            item.IGSTRate = rates.IGST;
+            item.IGSTAmount = Math.Round(item.Amount * rates.IGST / 100, 2, MidpointRounding.AwayFromZero);
         }
         else if (taxType == "CGST_SGST")
         {
-            item.CGSTRate = cgst;
-            item.SGSTRate = sgst;
-            item.CGSTAmount = Math.Round(item.Amount * cgst / 100, 2, MidpointRounding.AwayFromZero);
-            item.SGSTAmount = Math.Round(item.Amount * sgst / 100, 2, MidpointRounding.AwayFromZero);
+            item.CGSTRate = rates.CGST;
+            item.SGSTRate = rates.SGST;
+            item.CGSTAmount = Math.Round(item.Amount * rates.CGST / 100, 2, MidpointRounding.AwayFromZero);
+            item.SGSTAmount = Math.Round(item.Amount * rates.SGST / 100, 2, MidpointRounding.AwayFromZero);
         }
     }
 

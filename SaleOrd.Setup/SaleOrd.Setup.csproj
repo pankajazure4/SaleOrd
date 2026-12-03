@@ -1,0 +1,30 @@
+﻿<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseWindowsForms>true</UseWindowsForms>
+    <PlatformTarget>x64</PlatformTarget>
+    <AssemblyName>SaleOrd.Setup</AssemblyName>
+    <RootNamespace>SaleOrd.Setup</RootNamespace>
+    <!-- requireAdministrator: SQL Express install, IIS config, Program Files writes -->
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.Data.SqlClient" Version="6.1.1" />
+    <PackageReference Include="Microsoft.Web.Administration" Version="11.1.0" />
+  </ItemGroup>
+
+  <!-- Reused for AppDbContext + the real EF Core migrations — this wizard
+       runs Database.Migrate() against the exact same migration set the web
+       app itself would run on first start, rather than maintaining a
+       second, duplicate SQL script trail (see SyncMast.Setup's DbUp
+       approach for the alternative this deliberately avoids). -->
+  <ItemGroup>
+    <ProjectReference Include="..\SaleOrd.csproj" />
+  </ItemGroup>
+
+</Project>

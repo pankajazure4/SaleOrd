@@ -137,18 +137,25 @@ public class SyncOrchestrator
             _ratesTimer = new System.Threading.Timer(async _ => await RunRatesSyncPrioritizedAsync(manual: false), null, 5000, pollMs);
         }
 
-        // Pre-close check (RunPreCloseCheckAsync) — always on, unlike Rates
-        // sync, since it's a correctness fix for the order-status display
-        // rather than an optional heavy backfill. Polls every 15 minutes;
-        // RunPreCloseCheckAsync's own per-company due-check (hourly, against
-        // SyncLogs) decides whether a poll actually needs to hit Tally, same
-        // pattern as RunVoucherInventorySyncAsync.
-        _precloseTimer = new System.Threading.Timer(async _ => await RunPreCloseCheckPrioritizedAsync(), null, 8000, 15 * 60_000);
+        // Pre-close check (RunPreCloseCheckAsync) — was unconditionally always
+        // on; now gated behind PreCloseCheckIntervalMinutes (0 = disabled)
+        // the same way Rates sync is gated above, so it can be switched off
+        // on its own to isolate it from Master sync/Order push while
+        // diagnosing agent-side slowness, without reverting the feature
+        // entirely. RunPreCloseCheckAsync's own per-company due-check
+        // (hourly, against SyncLogs) still decides whether a poll actually
+        // needs to hit Tally, same pattern as RunVoucherInventorySyncAsync.
+        if (config.PreCloseCheckIntervalMinutes > 0)
+        {
+            var precloseMs = Math.Min(config.PreCloseCheckIntervalMinutes, 15) * 60_000;
+            _precloseTimer = new System.Threading.Timer(async _ => await RunPreCloseCheckPrioritizedAsync(), null, 8000, precloseMs);
+        }
 
         NextMasterSyncAt = DateTime.Now.AddMilliseconds(masterMs);
         NextOrderCycleAt = DateTime.Now.AddMilliseconds(2000 + orderMs);
         _logger.Info($"Agent started. Master sync every {config.MasterSyncIntervalMinutes}m, order cycle every {config.OrderPushIntervalMinutes}m, " +
-            (config.VoucherRatesSyncIntervalMinutes > 0 ? $"rates sync every {config.VoucherRatesSyncIntervalMinutes}m." : "rates sync manual only."));
+            (config.VoucherRatesSyncIntervalMinutes > 0 ? $"rates sync every {config.VoucherRatesSyncIntervalMinutes}m, " : "rates sync manual only, ") +
+            (config.PreCloseCheckIntervalMinutes > 0 ? $"pre-close check every {Math.Min(config.PreCloseCheckIntervalMinutes, 15)}m." : "pre-close check disabled."));
         RaiseStatus();
     }
 
@@ -201,6 +208,12 @@ public class SyncOrchestrator
     // needs to guarantee running on every click.
     public async Task RunRatesSyncNowAsync() => await RunRatesSyncPrioritizedAsync(manual: true);
 
+    // Manual "Check Pre-close" — lets the check still be run on demand even
+    // when PreCloseCheckIntervalMinutes is set to 0 (disabled) for
+    // isolation testing, same relationship RunRatesSyncNowAsync has to the
+    // opt-in Rates sync timer.
+    public async Task RunPreCloseCheckNowAsync() => await RunPreCloseCheckPrioritizedAsync(manual: true);
+
     // _ratesWantsLock is set for the ENTIRE attempt — from before the lock
     // is even requested until after it's released — so Master/Order see the
     // intent and step aside (see their timer callbacks in Start()) instead
@@ -226,12 +239,15 @@ public class SyncOrchestrator
     // Timer-driven poll only, so bounded wait (same reasoning as Rates
     // sync's timer path) rather than blocking — a stuck run elsewhere can't
     // wedge this forever, and the next 15-minute poll just tries again.
-    private async Task RunPreCloseCheckPrioritizedAsync()
+    private async Task RunPreCloseCheckPrioritizedAsync(bool manual = false)
     {
         _preCloseWantsLock = true;
         try
         {
-            await SafeRun(RunPreCloseCheckAsync, "Pre-close check", waitTimeout: TimeSpan.FromMinutes(3));
+            if (manual)
+                await SafeRun(RunPreCloseCheckAsync, "Pre-close check (manual)", blocking: true);
+            else
+                await SafeRun(RunPreCloseCheckAsync, "Pre-close check", waitTimeout: TimeSpan.FromMinutes(3));
         }
         finally
         {
@@ -273,7 +289,12 @@ public class SyncOrchestrator
 
             try
             {
-                var orders = await _sql.GetOrdersForPreCloseCheckAsync(_connString, company.CompanyId);
+                // Bounded to a recent window (see GetOrdersForPreCloseCheckAsync's
+                // comment) — a client with years of order history otherwise
+                // feeds an unbounded candidate set into both the SQL Items
+                // lookup (hit SQL Server's 2100-parameter limit on
+                // WESTERN MARKETING) and the Tally voucher pull below.
+                var orders = await _sql.GetOrdersForPreCloseCheckAsync(_connString, company.CompanyId, DateTime.Today.AddDays(-180));
                 if (orders.Count == 0)
                 {
                     await _sql.InsertSyncLogAsync(_connString, company.CompanyId, "PreCloseCheck", true, "No Synced orders to check.");

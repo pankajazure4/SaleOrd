@@ -733,19 +733,41 @@ public class SqlDataService
     // further to ever detect there, that order is done either way. Needs
     // Items (ordered Qty per line) to compare against Tally's own
     // OrderPreClosureQty and decide "fully" vs "partially" pre-closed.
-    public async Task<List<SaleOrder>> GetOrdersForPreCloseCheckAsync(string connString, int companyId)
+    //
+    // fromDate bounds this to a recent window — without it, every Synced
+    // order ever (Status never changes away from Synced just because it's
+    // old) stays a "candidate" forever, since nothing here resets
+    // IsFullyPreClosed=0 to exclude it. Confirmed on a live client
+    // (WESTERN MARKETING) with years of order history: the unbounded
+    // version's own SaleOrderId IN (...) lookup for Items alone blew past
+    // SQL Server's 2100-parameter limit ("The incoming request has too
+    // many parameters") on its very first run — and even if that query
+    // were chunked, the UNBOUNDED date range this orders list feeds into
+    // GetOrderPreCloseDataAsync's fromDate would mean a full-history Tally
+    // voucher scan every cycle, which this same client's Tally has
+    // crashed from before (see GetRecentSalesInvoicesAsync's comment).
+    // Items IN-clause is still chunked below as defense in depth even with
+    // this bound, in case a client has heavy order volume within the
+    // window too.
+    public async Task<List<SaleOrder>> GetOrdersForPreCloseCheckAsync(string connString, int companyId, DateTime fromDate)
     {
         using var conn = new SqlConnection(connString);
         await conn.OpenAsync();
 
         var orders = (await conn.QueryAsync<SaleOrder>(
-            "SELECT * FROM SaleOrders WHERE CompanyId = @CompanyId AND Status = 2 AND IsFullyPreClosed = 0",
-            new { CompanyId = companyId })).ToList();
+            "SELECT * FROM SaleOrders WHERE CompanyId = @CompanyId AND Status = 2 AND IsFullyPreClosed = 0 AND OrderDate >= @FromDate",
+            new { CompanyId = companyId, FromDate = fromDate })).ToList();
         if (orders.Count == 0) return orders;
 
         var orderIds = orders.Select(o => o.SaleOrderId).ToList();
-        var items = (await conn.QueryAsync<SaleOrderItem>(
-            "SELECT * FROM SaleOrderItems WHERE SaleOrderId IN @Ids", new { Ids = orderIds })).ToList();
+        var items = new List<SaleOrderItem>();
+        const int chunkSize = 1000;
+        for (int i = 0; i < orderIds.Count; i += chunkSize)
+        {
+            var chunk = orderIds.Skip(i).Take(chunkSize).ToList();
+            items.AddRange(await conn.QueryAsync<SaleOrderItem>(
+                "SELECT * FROM SaleOrderItems WHERE SaleOrderId IN @Ids", new { Ids = chunk }));
+        }
         foreach (var o in orders)
             o.Items = items.Where(i => i.SaleOrderId == o.SaleOrderId).ToList();
         return orders;

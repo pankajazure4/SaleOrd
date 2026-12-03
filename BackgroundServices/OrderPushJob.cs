@@ -30,6 +30,14 @@ public class OrderPushJob : BackgroundService
 
         var intervalMinutes = _config.GetValue<int>("TallySync:OrderPushIntervalMinutes", 3);
 
+        // Isolation switch mirrored from SaleOrd.SyncAgent's
+        // PreCloseCheckIntervalMinutes (0 = disabled there) — lets Pre-close
+        // be ruled in/out on its own here too, without touching Order
+        // push/invoice check, while diagnosing slowness. Default true (old
+        // always-on behaviour) so existing installs are unaffected unless
+        // this is explicitly set in appsettings.json.
+        var preCloseEnabled = _config.GetValue("TallySync:PreCloseCheckEnabled", true);
+
         while (!stoppingToken.IsCancellationRequested)
         {
             // Blocking, not TryStart — waits for a still-running master sync
@@ -40,7 +48,8 @@ public class OrderPushJob : BackgroundService
             {
                 await PushPendingOrdersAsync();
                 await CheckInvoiceStatusAsync();
-                await CheckPreCloseStatusAsync();
+                if (preCloseEnabled)
+                    await CheckPreCloseStatusAsync();
             }
             finally
             {
@@ -317,10 +326,18 @@ public class OrderPushJob : BackgroundService
         var settings = await db.AppSettings.ToListAsync();
         var voucherType = settings.FirstOrDefault(s => s.Key == "DefaultVoucherType")?.Value ?? "Sales Order";
 
+        // Bounded to a recent window — see SaleOrd.SyncAgent's
+        // GetOrdersForPreCloseCheckAsync comment. Without it, a client with
+        // years of order history (Status never changes away from Synced
+        // just because it's old) feeds an ever-growing candidate set into
+        // the Tally voucher pull below, which has crashed this kind of
+        // client's Tally before on an unbounded full-history scan.
+        var recentWindowStart = DateTime.Today.AddDays(-180);
         var orders = await db.SaleOrders
             .Include(o => o.Company)
             .Include(o => o.Items)
-            .Where(o => o.Status == OrderStatus.Synced && !o.IsFullyPreClosed && o.Company != null && o.Company.IsActive)
+            .Where(o => o.Status == OrderStatus.Synced && !o.IsFullyPreClosed && o.OrderDate >= recentWindowStart
+                && o.Company != null && o.Company.IsActive)
             .OrderBy(o => o.SaleOrderId)
             .ToListAsync();
 

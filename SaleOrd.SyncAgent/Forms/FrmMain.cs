@@ -26,6 +26,7 @@ public class FrmMain : Form
     private Button _btnStartStop = new();
     private Button _btnSyncNow = new();
     private Button _btnSyncRates = new();
+    private Button _btnCheckPreClose = new();
 
     // Config tab controls
     private TextBox _txtSqlServer = new();
@@ -37,6 +38,7 @@ public class FrmMain : Form
     private NumericUpDown _numMasterInterval = new();
     private NumericUpDown _numOrderInterval = new();
     private NumericUpDown _numRatesInterval = new();
+    private NumericUpDown _numPreCloseInterval = new();
     private CheckBox _chkStartMinimized = new();
     private CheckBox _chkAutoStart = new();
     private Label _lblConfigMsg = new();
@@ -242,9 +244,17 @@ public class FrmMain : Form
         UiTheme.StyleButton(_btnSyncRates, UiTheme.Info);
         _btnSyncRates.Margin = new Padding(10, 0, 0, 0);
         _btnSyncRates.Click += async (_, _) => await SyncRatesClicked();
+        // Lets Pre-close be checked on demand even with its own interval
+        // (below) set to 0/disabled — needed to isolate it from Master
+        // sync/Order push while diagnosing agent-side slowness.
+        _btnCheckPreClose.Text = "🔒  Check Pre-close";
+        UiTheme.StyleButton(_btnCheckPreClose, UiTheme.Info);
+        _btnCheckPreClose.Margin = new Padding(10, 0, 0, 0);
+        _btnCheckPreClose.Click += async (_, _) => await CheckPreCloseClicked();
         btnRow.Controls.Add(_btnStartStop);
         btnRow.Controls.Add(_btnSyncNow);
         btnRow.Controls.Add(_btnSyncRates);
+        btnRow.Controls.Add(_btnCheckPreClose);
 
         controlGrid.Controls.Add(_lblRunState, 0, 0);
         controlGrid.Controls.Add(btnRow, 0, 1);
@@ -358,6 +368,11 @@ public class FrmMain : Form
         _numRatesInterval.Value = 0;
         _numRatesInterval.Width = 100;
         AddField(schedCfgGrid, "Sync Rates (min, 0=manual only)", _numRatesInterval);
+        _numPreCloseInterval.Minimum = 0;
+        _numPreCloseInterval.Maximum = 1440;
+        _numPreCloseInterval.Value = 15;
+        _numPreCloseInterval.Width = 100;
+        AddField(schedCfgGrid, "Pre-close check (min, 0=disabled)", _numPreCloseInterval);
         AddField(schedCfgGrid, "Start minimized", _chkStartMinimized);
         AddField(schedCfgGrid, "Start with Windows", _chkAutoStart);
 
@@ -484,6 +499,7 @@ public class FrmMain : Form
         _numMasterInterval.Value = Math.Clamp(_config.MasterSyncIntervalMinutes, 1, 1440);
         _numOrderInterval.Value = Math.Clamp(_config.OrderPushIntervalMinutes, 1, 1440);
         _numRatesInterval.Value = Math.Clamp(_config.VoucherRatesSyncIntervalMinutes, 0, 1440);
+        _numPreCloseInterval.Value = Math.Clamp(_config.PreCloseCheckIntervalMinutes, 0, 1440);
         _chkStartMinimized.Checked = _config.StartMinimized;
         _chkAutoStart.Checked = _config.AutoStartWithWindows;
 
@@ -554,6 +570,7 @@ public class FrmMain : Form
         _config.MasterSyncIntervalMinutes = (int)_numMasterInterval.Value;
         _config.OrderPushIntervalMinutes = (int)_numOrderInterval.Value;
         _config.VoucherRatesSyncIntervalMinutes = (int)_numRatesInterval.Value;
+        _config.PreCloseCheckIntervalMinutes = (int)_numPreCloseInterval.Value;
         _config.StartMinimized = _chkStartMinimized.Checked;
         _config.AutoStartWithWindows = _chkAutoStart.Checked;
 
@@ -598,6 +615,13 @@ public class FrmMain : Form
         _btnSyncRates.Enabled = false;
         try { await _orchestrator.RunRatesSyncNowAsync(); }
         finally { _btnSyncRates.Enabled = true; }
+    }
+
+    private async Task CheckPreCloseClicked()
+    {
+        _btnCheckPreClose.Enabled = false;
+        try { await _orchestrator.RunPreCloseCheckNowAsync(); }
+        finally { _btnCheckPreClose.Enabled = true; }
     }
 
     private async Task TestSqlClicked()

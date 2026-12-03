@@ -571,7 +571,7 @@ public class TallyService
     // on their remaining quantity. ORDERPRECLOSUREQTY/DATE/ORDERCLOSUREREASON
     // live inside AllInventoryEntries.BatchAllocations on the SO's OWN
     // voucher, set independently of whatever happens to any Invoice raised
-    // against it — confirmed against a reference project (SyncMast.Agent /
+    // against it — ported from a reference project (SyncMast.Agent /
     // SyncMast.Setup's 0026_order_preclosure_fields.sql migration) that
     // already reads this same pair of fields for a different client.
     //
@@ -584,6 +584,23 @@ public class TallyService
     // it. ORDERNO here is our own order.OrderNo, written into every item's
     // BATCHALLOCATIONS.LIST at push time (see PushSaleOrderAsync) — matching
     // on it needs no REMOTEID/GUID lookup.
+    //
+    // The TDL request shape below (ISMODIFY="No", one <FETCH> element per
+    // field, plain dotted paths with NO ".List:" colon addressing, and
+    // EXPLODEVCHTYPE on) is copied field-for-field from SyncMast's own
+    // SyncQueries seed for its "VoucherInventories" collection — NOT our own
+    // codebase's usual style (comma-joined FETCH, ISINITIALIZE="Yes",
+    // ".List:" colon paths, as used elsewhere in this file). That reference
+    // project's own migration history (0012→0017) shows 3 earlier attempts
+    // using colon-path/wildcard addressing that EITHER never resolved a
+    // BatchAllocations-nested field at all, or did but crashed Tally under
+    // real load — only this exact recipe was confirmed (live Postman test)
+    // to reliably resolve nested BatchAllocations fields, which is exactly
+    // the kind of field ORDERPRECLOSUREQTY/DATE/REASON are. Since this
+    // client doesn't allow pre-upload testing, the already-proven recipe is
+    // used here verbatim rather than risking our own untested variant —
+    // the response element names (ALLINVENTORYENTRIES.LIST/BATCHALLOCATIONS.LIST)
+    // come back identical either way, so the parsing loop below needs no change.
     //
     // One bulk pull per company per cycle, bounded by fromDate — same
     // pattern as GetVoucherInventoryAsync/GetRecentSalesInvoicesAsync, for
@@ -600,17 +617,22 @@ public class TallyService
       <SVFROMDATE TYPE=""Date"">{fromDate:yyyyMMdd}</SVFROMDATE>
       <SVTODATE TYPE=""Date"">{DateTime.Today:yyyyMMdd}</SVTODATE>
       <SVEXPORTFORMAT>$$SysName:XML</SVEXPORTFORMAT>
+      <EXPLODEVCHTYPE>Yes</EXPLODEVCHTYPE>
     </STATICVARIABLES>
     <TDL><TDLMESSAGE>
-      <COLLECTION NAME=""OrderPreClose"" ISINITIALIZE=""Yes"">
+      <COLLECTION NAME=""OrderPreClose"" ISMODIFY=""No"">
         <TYPE>Voucher</TYPE>
+        <FETCH>GUID</FETCH>
+        <FETCH>VOUCHERNUMBER</FETCH>
+        <FETCH>VOUCHERTYPENAME</FETCH>
+        <FETCH>ALLINVENTORYENTRIES.LIST</FETCH>
+        <FETCH>ALLINVENTORYENTRIES.ACTUALQTY</FETCH>
+        <FETCH>ALLINVENTORYENTRIES.BATCHALLOCATIONS.LIST</FETCH>
+        <FETCH>ALLINVENTORYENTRIES.BATCHALLOCATIONS.ORDERNO</FETCH>
+        <FETCH>ALLINVENTORYENTRIES.BATCHALLOCATIONS.ORDERPRECLOSUREDATE</FETCH>
+        <FETCH>ALLINVENTORYENTRIES.BATCHALLOCATIONS.ORDERPRECLOSUREQTY</FETCH>
+        <FETCH>ALLINVENTORYENTRIES.BATCHALLOCATIONS.ORDERCLOSUREREASON</FETCH>
         <FILTER>IsThisOrderType</FILTER>
-        <FETCH>VoucherNumber,Date,
-               AllInventoryEntries.List:ActualQty,
-               AllInventoryEntries.List:BatchAllocations.List:OrderNo,
-               AllInventoryEntries.List:BatchAllocations.List:OrderPreClosureQty,
-               AllInventoryEntries.List:BatchAllocations.List:OrderPreClosureDate,
-               AllInventoryEntries.List:BatchAllocations.List:OrderClosureReason</FETCH>
       </COLLECTION>
       <SYSTEM TYPE=""Formulae"" NAME=""IsThisOrderType"">$$IsEqual:$VoucherTypeName:""{Escape(voucherTypeName)}""</SYSTEM>
     </TDLMESSAGE></TDL>
@@ -620,9 +642,26 @@ public class TallyService
         var doc = await PostXmlAsync(tallyUrl, xml);
         if (doc == null) return new();
 
+        // FILTER re-added after a live run confirmed the UNfiltered version
+        // (pulling every voucher TYPE's full inventory/batch data for the
+        // whole date window, with EXPLODEVCHTYPE on) is too much data —
+        // timed out at the HttpClient's 30s limit on a real client
+        // (WESTERN MARKETING) before Tally even finished responding.
+        // Originally left out to match the reference project's own
+        // untested-with-FILTER Postman request byte-for-byte, but an actual
+        // measured timeout is stronger evidence than that caution — FILTER
+        // is a standard, independent TDL COLLECTION attribute (every other
+        // bulk voucher query in this file already combines it with
+        // ISINITIALIZE="Yes" safely), so there's no real reason it wouldn't
+        // combine the same way with ISMODIFY="No". The C# VOUCHERTYPENAME
+        // check below is kept as a cheap second check, not a replacement.
         var results = new List<OrderPreCloseRecord>();
         foreach (var vch in doc.Descendants("VOUCHER"))
         {
+            var vchType = vch.Element("VOUCHERTYPENAME")?.Value?.Trim();
+            if (!string.Equals(vchType, voucherTypeName, StringComparison.OrdinalIgnoreCase))
+                continue;
+
             foreach (var entry in vch.Descendants("ALLINVENTORYENTRIES.LIST"))
             {
                 var actualQty = ParseQty(entry.Element("ACTUALQTY")?.Value);

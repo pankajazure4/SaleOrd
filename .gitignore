@@ -16,6 +16,8 @@ SaleOrd.SyncAgent/installer/payload/
 SaleOrd.SyncAgent/installer/Output/
 SalesPush.SyncAgent/installer/payload/
 SalesPush.SyncAgent/installer/Output/
+installer/payload/
+installer/Output/
 
 TestResults/
 

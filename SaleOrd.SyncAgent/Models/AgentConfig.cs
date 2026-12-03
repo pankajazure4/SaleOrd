@@ -23,6 +23,14 @@ public class AgentConfig
     // push if it shares a timer/lock with anything time-sensitive).
     public int VoucherRatesSyncIntervalMinutes { get; set; } = 0;
 
+    // 0 = disabled — same isolation switch as VoucherRatesSyncIntervalMinutes
+    // above, added so the Pre-close check can be ruled in/out independently
+    // while diagnosing agent-side slowness, without touching Master sync or
+    // Order push. Default kept at 15 (its old always-on poll interval) so
+    // existing installs see no behaviour change until someone explicitly
+    // sets this to 0.
+    public int PreCloseCheckIntervalMinutes { get; set; } = 15;
+
     public bool StartMinimized { get; set; } = false;
     public bool AutoStartWithWindows { get; set; } = true;
 
